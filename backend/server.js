@@ -185,8 +185,14 @@ const CREATE_USERS_TABLE = `
     name          TEXT NOT NULL,
     email         TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
-    role          TEXT NOT NULL CHECK (role IN ('rider', 'driver'))
+    role          TEXT NOT NULL CHECK (role IN ('rider', 'driver')),
+    created_at    TIMESTAMPTZ
   )`;
+
+// Databases created before created_at existed are upgraded at startup. The
+// column is nullable: accounts that predate it have no known sign-up time.
+const ADD_CREATED_AT_COLUMN =
+  "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ";
 
 let pool = null;             // pg Pool; null when DATABASE_URL is missing or unusable
 let usersTableReady = false;
@@ -267,12 +273,13 @@ async function connectDatabase() {
   }
 }
 
-/** Creates the users table if it does not exist yet. Safe to call often. */
+/** Creates the users table (and upgrades older ones). Safe to call often. */
 function ensureUsersTable() {
   if (usersTableReady) return Promise.resolve();
   if (!usersTablePromise) {
     usersTablePromise = pool
       .query(CREATE_USERS_TABLE)
+      .then(() => pool.query(ADD_CREATED_AT_COLUMN))
       .then(() => { usersTableReady = true; })
       .finally(() => { usersTablePromise = null; });
   }
@@ -340,6 +347,12 @@ function readLogin(body) {
   return { email, password };
 }
 
+/** The account as sent to the client — never the password hash. */
+function publicUser(row) {
+  const { id, name, email, role, created_at: createdAt } = row;
+  return { id, name, email, role, createdAt };
+}
+
 /** Database errors carry a SQLSTATE or system code and mean "try later" (503). */
 function sendAccountError(res, route, err) {
   console.error(`Account route ${route} failed:`, err.message);
@@ -362,12 +375,13 @@ app.post("/api/register", async (req, res) => {
     await ensureUsersTable();
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
     const { rows } = await pool.query(
-      "INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, $4) " +
-      "RETURNING id, name, email, role",
+      "INSERT INTO users (name, email, password_hash, role, created_at) " +
+      "VALUES ($1, $2, $3, $4, NOW()) " +
+      "RETURNING id, name, email, role, created_at",
       [name, email, passwordHash, role]
     );
     const user = rows[0];
-    return res.status(201).json({ token: signToken(user), user });
+    return res.status(201).json({ token: signToken(user), user: publicUser(user) });
   } catch (err) {
     if (err instanceof HttpError) {
       return res.status(err.status).json({ error: err.message });
@@ -387,7 +401,7 @@ app.post("/api/login", async (req, res) => {
     requireAccounts();
     await ensureUsersTable();
     const { rows } = await pool.query(
-      "SELECT id, name, email, role, password_hash FROM users WHERE email = $1",
+      "SELECT id, name, email, role, password_hash, created_at FROM users WHERE email = $1",
       [email]
     );
     const user = rows[0];
@@ -395,8 +409,7 @@ app.post("/api/login", async (req, res) => {
     if (!passwordMatches) {
       return res.status(401).json({ error: "Email or password is incorrect." });
     }
-    delete user.password_hash;
-    return res.json({ token: signToken(user), user });
+    return res.json({ token: signToken(user), user: publicUser(user) });
   } catch (err) {
     if (err instanceof HttpError) {
       return res.status(err.status).json({ error: err.message });

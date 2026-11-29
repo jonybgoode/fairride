@@ -68,9 +68,15 @@ async function main() {
     if (account.status !== 201 || !account.data.token || !account.data.user) {
       throw new Error("Register failed: " + JSON.stringify(account));
     }
+    // The sign-up time comes from the database clock, so allow some slack.
+    const ageMs = Date.now() - Date.parse(account.data.user.createdAt);
+    if (!(Math.abs(ageMs) < 5 * 60 * 1000)) {
+      throw new Error("Register returned no current createdAt: " +
+        JSON.stringify(account.data.user));
+    }
   }
   console.log("1. Registered driver #" + driverAccount.data.user.id +
-    " and rider #" + riderAccount.data.user.id + ", both with tokens");
+    " and rider #" + riderAccount.data.user.id + ", both with tokens and sign-up times");
 
   // 2. Login checks
   const good = await post("/api/login", {
@@ -78,6 +84,12 @@ async function main() {
   });
   if (good.status !== 200 || good.data.user.name !== "Smoke Test Driver") {
     throw new Error("Login with the right password failed: " + JSON.stringify(good));
+  }
+  if (good.data.user.createdAt !== driverAccount.data.user.createdAt) {
+    throw new Error("Login returned a different sign-up time than register");
+  }
+  if ("password_hash" in good.data.user) {
+    throw new Error("Login response exposes the password hash");
   }
   const wrong = await post("/api/login", {
     email: `smoke-driver-${stamp}@example.com`, password: "not-the-password"

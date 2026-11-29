@@ -48,7 +48,7 @@ No payment processor is integrated — the breakdown is calculated and displayed
 
 - **Node.js** + **Express** — REST endpoints (`/api/fare`, `/api/register`, `/api/login`, `/api/health`)
 - **Socket.io** — real-time ride matching and GPS streaming (every connection must present a valid login token)
-- **PostgreSQL** (`pg`) — user accounts; the `users` table is created automatically at startup
+- **PostgreSQL** (`pg`) — user accounts; the `users` table is created (and older databases upgraded) automatically at startup
 - **bcrypt** + **JSON Web Tokens** (`jsonwebtoken`) — password hashing and signed login tokens
 - **Vanilla JS/HTML/CSS** — single-file frontend, no framework, no build step
 
@@ -94,7 +94,7 @@ Requires **Node.js 18+** and a **PostgreSQL** database you can connect to — ei
    node server.js
    ```
 
-   The server listens on `http://localhost:3000`, creates the `users` table automatically, and also serves the Socket.io browser client. The port can be overridden with `PORT` in the `.env` file. Without `DATABASE_URL` and `JWT_SECRET` the server still starts and quotes fares, but registration and login answer `503` and realtime connections are refused.
+   The server listens on `http://localhost:3000`, creates (or upgrades) the `users` table automatically, and also serves the Socket.io browser client. The port can be overridden with `PORT` in the `.env` file. Without `DATABASE_URL` and `JWT_SECRET` the server still starts and quotes fares, but registration and login answer `503` and realtime connections are refused.
 
 2. **Serve the frontend** (from the repository root):
 
@@ -134,6 +134,8 @@ On Render's free plan the backend sleeps after 15 minutes without traffic, so th
 | `POST /api/login` | none | Verify `email` and `password` and return `{ token, user }` |
 | `GET /api/fare` | none | Fare quote for `pickup` and `dropoff` |
 | `GET /api/health` | none | Service status |
+
+`user` is the account's public profile, `{ id, name, email, role, createdAt }`. `createdAt` is the sign-up time recorded by the database; accounts created before the column existed have `null`.
 
 Login tokens expire after 7 days. Realtime connections must present one: `io(backendUrl, { auth: { token } })`. A connection without a valid token is refused before any event is handled, and a client whose token is no longer valid is sent back to the login screen.
 
