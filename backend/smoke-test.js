@@ -172,7 +172,9 @@ async function main() {
   rider.emit("rider_request", { pickup: PICKUP, dropoff: DROPOFF, fare: { fairFare: 5.58 } });
   const offer = await driverOffer;
   if (offer.pickup !== PICKUP || offer.dropoff !== DROPOFF || offer.riderName !== "Smoke Test Rider") {
-    throw new Error("driver received wrong request payload");
+    throw new Error("driver received wrong request payload: " + JSON.stringify({
+      pickup: offer.pickup, dropoff: offer.dropoff, riderName: offer.riderName
+    }));
   }
   console.log("5. Driver received rider_request");
 

@@ -269,6 +269,37 @@
     .modal-actions { display: flex; gap: 10px; }
     .modal-actions .btn { flex: 1; }
 
+    /* ---------- Payments (Stripe test mode: no real money moves) ---------- */
+    .btn.btn-inline { width: auto; flex: 1 1 auto; }
+    .ride-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+
+    .pay-status { color: var(--muted); font-size: 0.875rem; font-weight: 600; margin: 10px 0 0; }
+    .pay-status.paid { color: var(--green); }
+
+    .payout-box {
+      border: 1.5px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-top: 18px;
+    }
+    .payout-box.connected { border-color: var(--green-border); background: var(--green-bg); }
+    .payout-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .payout-title { font-weight: 700; font-size: 1rem; margin: 0; }
+    .payout-badge { display: none; font-size: 0.75rem; font-weight: 700; color: var(--green); }
+    .payout-badge.visible { display: inline; }
+    .payout-status { color: var(--muted); font-size: 0.875rem; margin: 6px 0 0; }
+    .payout-box .btn { margin-top: 12px; }
+
+    .payment-box { border: 1.5px solid var(--border); border-radius: 12px; padding: 16px; margin-top: 14px; }
+    .payment-box.pending { border-color: var(--blue-border); background: var(--blue-bg); }
+    .payment-box.paid { border-color: var(--green-border); background: var(--green-bg); }
+    .payment-box.failed { border-color: #f2b8b5; background: var(--surge-bg); }
+    .payment-title { font-weight: 700; font-size: 1.05rem; margin: 0; }
+    .payment-box.paid .payment-title { color: var(--green); }
+    .payment-detail { margin: 4px 0 0; font-weight: 600; }
+    .payment-message { color: var(--muted); font-size: 0.875rem; margin: 6px 0 0; }
+    .payment-box.failed .payment-message { color: var(--error); }
+    .payment-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    #payment-element { margin: 4px 0 16px; }
+    .payment-hint { color: var(--muted); font-size: 0.8125rem; margin: 12px 0 0; }
+
     /* ---------- Review modal (after a ride) ---------- */
     .star-picker {
       display: flex; justify-content: center; gap: 4px;
@@ -454,9 +485,22 @@
             <div class="track-marker" id="rider-track-marker"></div>
           </div>
           <div class="track-labels"><span>Pickup</span><span>Dropoff</span></div>
+          <p class="pay-status" id="rider-pay-status">Not paid yet.</p>
           <p class="live-coords" id="rider-live-coords">Waiting for driver GPS…</p>
           <div style="margin-top: 14px;">
-            <button type="button" class="btn btn-secondary" id="end-ride-rider">End Ride (demo)</button>
+            <button type="button" class="btn btn-green btn-inline" id="pay-now-btn" disabled>Pay Now</button>
+            <button type="button" class="btn btn-secondary btn-inline" id="end-ride-rider">End Ride (demo)</button>
+          </div>
+        </div>
+
+        <!-- After the ride: pay, or see that Stripe confirmed the payment -->
+        <div class="payment-box" id="payment-box" hidden aria-live="polite">
+          <p class="payment-title" id="payment-box-title">Pay for your ride</p>
+          <p class="payment-detail" id="payment-box-detail"></p>
+          <p class="payment-message" id="payment-box-message"></p>
+          <div class="payment-actions">
+            <button type="button" class="btn btn-green btn-inline" id="payment-box-pay" disabled>Pay Now</button>
+            <button type="button" class="btn btn-secondary btn-inline" id="payment-box-dismiss" disabled>Dismiss</button>
           </div>
         </div>
 
@@ -474,6 +518,18 @@
         <p class="driver-status" id="driver-status">Offline — go online to receive ride requests.</p>
         <p class="driver-status"><span class="driver-count" id="driver-count">0</span> drivers online</p>
 
+        <!-- Getting paid: the 95% share goes to the bank account connected with Stripe -->
+        <div class="payout-box" id="payout-box">
+          <div class="payout-heading">
+            <p class="payout-title">Getting paid</p>
+            <span class="payout-badge" id="payout-badge">Bank Connected ✓</span>
+          </div>
+          <p class="payout-status" id="payout-text">Your 95% share goes to the bank account you connect with Stripe.</p>
+          <button type="button" class="btn btn-green" id="connect-bank-btn" disabled>Connect Bank Account</button>
+          <div class="form-error-summary" id="payout-error" role="alert"></div>
+        </div>
+        <p class="pay-status" id="driver-payment-note" hidden></p>
+
         <!-- Ride in progress (driver view) -->
         <div class="ride-progress" id="driver-ride" hidden aria-live="polite">
           <div class="ride-heading">
@@ -482,6 +538,7 @@
           </div>
           <p class="ride-route" id="driver-ride-route"></p>
           <div class="fare-rows" id="driver-ride-rows"></div>
+          <p class="pay-status" id="driver-pay-status">Waiting for the rider to pay.</p>
           <p class="gps-note">
             <span class="status-dot" aria-hidden="true"></span>
             Simulated GPS is streaming to your rider every 2 seconds.
@@ -504,6 +561,22 @@
             <button type="button" class="btn btn-secondary" id="decline-ride">Decline</button>
             <button type="button" class="btn btn-green" id="accept-ride">Accept Ride</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Rider: pay by card (Stripe Payment Element) -->
+      <div class="modal-backdrop" id="payment-modal" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="payment-title">
+          <h3 id="payment-title">Pay for your ride</h3>
+          <p class="modal-route" id="payment-route"></p>
+          <p class="modal-fare" id="payment-amount"></p>
+          <div id="payment-element"></div>
+          <div class="form-error-summary" id="payment-error" role="alert"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="payment-cancel" disabled>Cancel</button>
+            <button type="button" class="btn btn-green" id="payment-submit" disabled>Pay</button>
+          </div>
+          <p class="payment-hint">Test mode: card 4242 4242 4242 4242, any future date, any CVC. No real money moves.</p>
         </div>
       </div>
 
@@ -537,7 +610,7 @@
 
   <footer class="site-footer">
     <p><strong>FairRide is a peer-to-peer matching service. Drivers must maintain their own commercial insurance.</strong></p>
-    <p>Fares are simulated and no real payments are processed. This is an unofficial demo, not affiliated with any rideshare company.</p>
+    <p>Fares are simulated. Card payments are processed by Stripe in test mode on this demo, so no real money moves. This is an unofficial demo, not affiliated with any rideshare company.</p>
   </footer>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
@@ -718,6 +791,28 @@
     const reviewSkipBtn = $("review-skip");
     const reviewSubmitBtn = $("review-submit");
     const toast = $("toast");
+    const riderPayStatus = $("rider-pay-status");
+    const payNowBtn = $("pay-now-btn");
+    const paymentBox = $("payment-box");
+    const paymentBoxTitle = $("payment-box-title");
+    const paymentBoxDetail = $("payment-box-detail");
+    const paymentBoxMessage = $("payment-box-message");
+    const paymentBoxPayBtn = $("payment-box-pay");
+    const paymentBoxDismissBtn = $("payment-box-dismiss");
+    const payoutBox = $("payout-box");
+    const payoutBadge = $("payout-badge");
+    const payoutText = $("payout-text");
+    const payoutError = $("payout-error");
+    const connectBankBtn = $("connect-bank-btn");
+    const driverPayStatus = $("driver-pay-status");
+    const driverPaymentNote = $("driver-payment-note");
+    const paymentModal = $("payment-modal");
+    const paymentRoute = $("payment-route");
+    const paymentAmount = $("payment-amount");
+    const paymentElementHost = $("payment-element");
+    const paymentError = $("payment-error");
+    const paymentCancelBtn = $("payment-cancel");
+    const paymentSubmitBtn = $("payment-submit");
 
     /* ---------- State ---------- */
     let token = null;          // JWT sent with the socket handshake
@@ -733,6 +828,13 @@
     let reviewRide = null;     // finished ride waiting for a rating: { rideId }
     let reviewRating = 0;      // stars chosen so far (0 = none)
     let reviewBusy = false;
+    let riderPayment = null;     // the rider's current or last ride and its card payment
+    let driverPayment = null;    // the driver's current or last ride and the rider's payment
+    let accountProfile = null;   // the signed-in account as /api/me last described it
+    let stripeApi = null;        // Stripe.js instance, created on first use
+    let paymentElements = null;  // Stripe Elements of the open payment dialog
+    let paymentElement = null;
+    let paymentBusy = false;     // a payment request is in flight
 
     /* ---------- Helpers ---------- */
 
@@ -953,6 +1055,9 @@
       accountStats.textContent = "";
       closeReviewModal();
       if (typeof user.totalRides === "number") applyProfile(user);
+      renderPayouts(user);
+      restorePayments(user.id);
+      handleStripeReturn(user);
       refreshProfile();
 
       // The account's role decides which dashboard exists for this user.
@@ -982,6 +1087,9 @@
       app.hidden = true;
       accountBar.hidden = true;
       accountStats.textContent = "";
+      riderPayment = null;
+      driverPayment = null;
+      accountProfile = null;
       authScreen.hidden = false;
       if (message) showSummary(loginError, message);
     }
@@ -1010,6 +1118,7 @@
       }
       stopGpsSimulation();
       localStorage.removeItem(TOKEN_KEY);
+      try { sessionStorage.removeItem(RIDER_PAYMENT_KEY); } catch (err) { /* storage unavailable */ }
       location.reload();
     });
 
@@ -1125,7 +1234,7 @@
       fareBaseline.textContent = "Standard rideshare ~" + fmt(fare.baselineTotal);
       fareBaseline.title = "Simulated baseline price";
       fareSave.textContent = "Save " + fmt(fare.riderSavings) + " (20%)";
-      fareMiles.textContent = "Trip distance: " + fare.miles + " mi \u00b7 simulated quote, no real charge";
+      fareMiles.textContent = "Trip distance: " + fare.miles + " mi \u00b7 simulated quote, paid by card after the ride";
       fareRows.innerHTML = breakdownRows(fare);
     }
 
@@ -1147,6 +1256,7 @@
       searching.hidden = true;
       riderRide.hidden = true;
       if (currentFare) fareResult.hidden = false;
+      renderRiderPayment();
     }
 
     endRideRiderBtn.addEventListener("click", () => socket.emit("ride_complete"));
@@ -1187,6 +1297,7 @@
       if (e.key !== "Escape") return;
       if (modalOpen) closeModal();
       else if (!reviewModal.hidden) closeReviewModal();
+      else if (!paymentModal.hidden) closePaymentModal();
     });
 
     acceptRideBtn.addEventListener("click", () => {
@@ -1214,6 +1325,13 @@
           driverRideRoute.textContent = ride.pickup + " \u2192 " + ride.dropoff;
           driverRideRows.innerHTML = breakdownRows(ride.fare, { totalLabel: "Rider pays" });
           startGpsSimulation(ride.fare);
+          driverPayment = {
+            rideId: ride.rideId, status: ride.paymentStatus || "unpaid",
+            amount: ride.fare ? ride.fare.fairFare : null,
+            driverShare: ride.fare ? ride.fare.driverShare : null,
+            riderName: ride.riderName
+          };
+          renderDriverPayment();
           return;
         }
         searching.hidden = true;
@@ -1225,6 +1343,17 @@
         riderTrackFill.style.width = "0%";
         riderTrackMarker.style.left = "0%";
         riderLiveCoords.textContent = "Waiting for driver GPS…";
+        riderPayment = {
+          rideId: ride.rideId, status: ride.paymentStatus || "unpaid",
+          amount: ride.fare ? ride.fare.fairFare : null,
+          driverShare: ride.fare ? ride.fare.driverShare : null,
+          currency: ride.fare && ride.fare.currency ? ride.fare.currency : "USD",
+          driverName: ride.driver ? ride.driver.name : "your driver",
+          pickup: ride.pickup, dropoff: ride.dropoff,
+          started: false, paidAt: null, message: null, dismissed: false
+        };
+        storeRiderPayment();
+        renderRiderPayment();
       });
 
       socket.on("location_update", (payload) => {
@@ -1243,10 +1372,16 @@
         stopGpsSimulation();
         if (currentUser.role === "driver") {
           driverRide.hidden = true;
-          showToast("Ride ended. Driver earnings were simulated — no real payment.");
+          renderDriverPayment();
+          showToast(driverPayment && driverPayment.status === "paid"
+            ? "Ride ended — already paid by card."
+            : "Ride ended. The rider can now pay by card.");
         } else {
           resetRiderView();
-          showToast("Ride ended. Thanks for trying FairRide!");
+          renderRiderPayment();
+        showToast(riderPayment && riderPayment.status === "paid"
+          ? "Ride ended — already paid by card."
+          : "Ride ended. You can now pay for the ride by card.");
         }
       });
 
@@ -1297,9 +1432,61 @@
 
       // Someone rated this account: keep the header summary current
       socket.on("profile_updated", (summary) => applyProfile(summary));
+
+      // The server's Stripe webhook reports the outcome of a card payment.
+      socket.on("payment_complete", (info) => {
+        const payload = info || {};
+        if (currentUser.role === "driver") {
+          if (!driverPayment || (payload.rideId && payload.rideId !== driverPayment.rideId)) return;
+          const already = driverPayment.status === "paid";
+          driverPayment = Object.assign({}, driverPayment, {
+            status: "paid", amount: payload.amount, driverShare: payload.driverShare
+          });
+          renderDriverPayment();
+          if (!already) {
+            showToast("Payment Complete \u2713 \u2014 the rider paid " + fmt(payload.amount) +
+              "; your " + fmt(payload.driverShare) + " share is on its way.");
+          }
+        } else {
+          if (riderPayment && payload.rideId && payload.rideId !== riderPayment.rideId) return;
+          const already = Boolean(riderPayment) && riderPayment.status === "paid";
+          applyRiderPaymentSummary(Object.assign({}, payload, { status: "paid" }));
+          if (!already) showToast("Payment Complete \u2713 \u2014 " + fmt(payload.amount) + " paid.");
+        }
+      });
+
+      socket.on("payment_failed", (info) => {
+        const payload = info || {};
+        if (typeof payload.rideId !== "string") return;
+        if (riderPayment && payload.rideId !== riderPayment.rideId) return;
+        const already = Boolean(riderPayment) && riderPayment.status === "failed";
+        applyRiderPaymentSummary(Object.assign({}, payload, { status: "failed" }));
+        if (!already) showToast(payload.message || "The card payment failed.");
+      });
+
+      socket.on("stripe_account_updated", async (info) => {
+        if (currentUser.role !== "driver") return;
+        const fresh = await refreshProfile();
+        if (!fresh) return;
+        if (info && info.connected === false) {
+          showToast("Your bank account was disconnected from Stripe.");
+        } else if (fresh.stripePayoutsEnabled === true) {
+          showToast("Bank account connected \u2014 you're ready to get paid.");
+        } else {
+          showToast("Stripe is still reviewing your details.");
+        }
+      });
     }
 
     function resetRideViews() {
+      // The ride was cancelled, not finished: nothing is left to pay, unless
+      // a card payment already went through (that one must stay visible).
+      closePaymentModal();
+      if (riderPayment && riderPayment.status !== "paid") {
+        riderPayment = null;
+        storeRiderPayment();
+      }
+      if (driverPayment && driverPayment.status !== "paid") driverPayment = null;
       searching.hidden = true;
       riderRide.hidden = true;
       driverRide.hidden = true;
@@ -1324,13 +1511,16 @@
     function applyProfile(summary) {
       if (!summary || typeof summary.totalRides !== "number") return;
       accountStats.textContent = formatStats(summary.averageRating, summary.totalRides);
+      accountProfile = summary;
+      if (typeof summary.stripeAccountId !== "undefined") renderPayouts(summary);
     }
 
     async function refreshProfile() {
-      if (!token) return;
+      if (!token) return null;
       try {
         const data = await apiRequest("GET", "/api/me");
         applyProfile(data.user);
+        return data.user;
       } catch (err) {
         // The summary just stays as it is until the next successful fetch.
       }
@@ -1431,6 +1621,415 @@
       }
     });
 
+    /* ---------- Payments: card payment through Stripe ----------
+       The rider pays for a ride with Stripe's Payment Element, during the
+       trip or after it. The server creates the payment with its 5% fee and
+       sends the other 95% to the driver's connected Stripe account; its
+       webhook then tells both dashboards that the payment succeeded.
+       Stripe runs in TEST mode here (card 4242 4242 4242 4242): no real
+       money moves. */
+
+    const STRIPE_PUBLISHABLE_KEY =
+      window.FAIRRIDE_STRIPE_PUBLISHABLE_KEY ||
+      "pk_test_51UgwJcRgzCyFbiljKcEKyhAA8mBWT5twJmeidq34ueafoRt1ERRtQTTfDzKJKVmerC9cfltQCXLRHQKmLJT06LkN00BB21gV9C";
+    const RIDER_PAYMENT_KEY = "fairride.payment";       // sessionStorage
+    const STORED_PAYMENT_TTL_MS = 24 * 60 * 60 * 1000;  // a pending payment is only worth a day
+    let stripeScriptPromise = null;
+    let paymentSession = 0;    // bumped whenever the payment dialog opens or closes
+    let paymentPhase = null;   // "loading" | "confirming" | null
+
+    /* The rider's payment survives a reload or a 3-D Secure redirect through
+       sessionStorage, but only for the account that started it. */
+    function readStoredRiderPayment() {
+      let stored = null;
+      try {
+        stored = JSON.parse(sessionStorage.getItem(RIDER_PAYMENT_KEY) || "null");
+      } catch (err) {
+        stored = null;
+      }
+      if (!stored || typeof stored.rideId !== "string") return null;
+      if (stored.ownerId !== currentUser.id) return null;
+      if (typeof stored.savedAt !== "number" || Date.now() - stored.savedAt > STORED_PAYMENT_TTL_MS) {
+        return null;
+      }
+      return stored;
+    }
+
+    function storeRiderPayment() {
+      try {
+        if (riderPayment && currentUser) {
+          const copy = Object.assign({}, riderPayment, { ownerId: currentUser.id, savedAt: Date.now() });
+          sessionStorage.setItem(RIDER_PAYMENT_KEY, JSON.stringify(copy));
+        } else {
+          sessionStorage.removeItem(RIDER_PAYMENT_KEY);
+        }
+      } catch (err) {
+        // Storage unavailable: the state simply lives in memory instead.
+      }
+    }
+
+    function restorePayments(ownerId) {
+      const stored = readStoredRiderPayment();
+      if (stored) {
+        riderPayment = Object.assign(
+          { status: "unpaid", started: false, paidAt: null, message: null, dismissed: false },
+          stored
+        );
+        // A payment that was under way is settled with the server first.
+        if (riderPayment.status === "processing" || riderPayment.started) checkRiderPayment(true);
+      }
+      renderRiderPayment();
+    }
+
+    /* Merge a payment summary from the server (or a socket event) into the
+       rider's state. Money fields are dollars. */
+    function applyRiderPaymentSummary(data) {
+      if (!data || typeof data.rideId !== "string") return;
+      const prev = riderPayment && riderPayment.rideId === data.rideId ? riderPayment : {};
+      const status = data.status || prev.status || "unpaid";
+      riderPayment = Object.assign({}, prev, {
+        rideId: data.rideId,
+        status,
+        amount: typeof data.amount === "number" ? data.amount : prev.amount,
+        driverShare: typeof data.driverShare === "number" ? data.driverShare : prev.driverShare,
+        currency: data.currency || prev.currency || "USD",
+        paidAt: data.paidAt || prev.paidAt || (status === "paid" ? new Date().toISOString() : null),
+        message: status === "failed"
+          ? (data.message || prev.message || "The card was declined. Try another card.")
+          : prev.message,
+        started: true,
+        dismissed: status === "paid" ? false : prev.dismissed
+      });
+      storeRiderPayment();
+      renderRiderPayment();
+    }
+
+    function renderRiderPayment() {
+      const p = riderPayment;
+      const paid = Boolean(p) && p.status === "paid";
+      const processing = Boolean(p) && p.status === "processing";
+      const failed = Boolean(p) && p.status === "failed";
+      const amount = p ? fmt(p.amount) : "";
+      const driverName = p && p.driverName ? p.driverName : "your driver";
+
+      riderPayStatus.textContent = !p ? "Not paid yet."
+        : paid ? "Paid \u2713 \u2014 " + amount
+        : processing ? "Payment processing\u2026"
+        : failed ? "Card payment failed \u2014 try again."
+        : "Not paid yet.";
+      riderPayStatus.classList.toggle("paid", paid);
+      payNowBtn.disabled = paymentBusy || !p || paid || processing;
+
+      // The box below the ride form only appears once the ride card is gone.
+      const show = Boolean(p) && riderRide.hidden && !p.dismissed;
+      paymentBox.hidden = !show;
+      if (!show) return;
+      paymentBox.classList.toggle("pending", processing);
+      paymentBox.classList.toggle("paid", paid);
+      paymentBox.classList.toggle("failed", failed);
+      if (paid) {
+        paymentBoxTitle.textContent = "Payment Complete \u2713";
+        paymentBoxDetail.textContent = amount + " paid \u00b7 " + fmt(p.driverShare) +
+          " went to " + driverName + " (95%)";
+        paymentBoxMessage.textContent = "";
+      } else if (processing) {
+        paymentBoxTitle.textContent = "Processing payment\u2026";
+        paymentBoxDetail.textContent = amount + " for " + (p.pickup || "your ride");
+        paymentBoxMessage.textContent = "Your bank may still be approving the card. " +
+          "We'll update this as soon as Stripe confirms.";
+      } else {
+        paymentBoxTitle.textContent = "Pay for your ride";
+        paymentBoxDetail.textContent = amount + " \u00b7 " + fmt(p.driverShare) + " goes to " + driverName;
+        paymentBoxMessage.textContent = failed
+          ? (p.message || "The card was declined. Try another card.")
+          : "Card payment is optional \u2014 this demo never moves real money.";
+      }
+      paymentBoxPayBtn.textContent = processing ? "Check payment status" : "Pay Now";
+      paymentBoxPayBtn.disabled = paymentBusy;
+      paymentBoxDismissBtn.disabled = paymentBusy;
+    }
+
+    function renderDriverPayment() {
+      const p = driverPayment;
+      const paid = Boolean(p) && p.status === "paid";
+      const processing = Boolean(p) && p.status === "processing";
+      const failed = Boolean(p) && p.status === "failed";
+      const share = p ? fmt(p.driverShare) : "";
+      driverPayStatus.textContent = !p ? "Waiting for the rider to pay."
+        : paid ? "Paid \u2713 \u2014 your " + share + " share is on its way to your bank account."
+        : processing ? "The rider is paying by card\u2026"
+        : failed ? "The rider's card payment failed."
+        : "Waiting for the rider to pay.";
+      driverPayStatus.classList.toggle("paid", paid);
+      const show = Boolean(p) && driverRide.hidden;
+      driverPaymentNote.hidden = !show;
+      if (show) {
+        driverPaymentNote.textContent = paid
+          ? "Last ride: paid \u2713 \u2014 your " + share + " share is on its way to your bank account."
+          : failed ? "Last ride: the rider's card payment failed."
+          : "Last ride: the rider hasn't paid by card yet.";
+      }
+      driverPaymentNote.classList.toggle("paid", paid);
+    }
+
+    /* "Getting paid" box on the driver dashboard. */
+    function renderPayouts(summary) {
+      const info = summary || {};
+      const connected = Boolean(info.stripeAccountId);
+      const ready = connected && info.stripePayoutsEnabled === true;
+      payoutBox.classList.toggle("connected", connected);
+      payoutBadge.classList.toggle("visible", connected);
+      payoutText.textContent = ready
+        ? "You're all set: your 95% share is paid out to your connected bank account."
+        : connected
+          ? "Stripe is still reviewing your details. Finish the setup to start receiving payouts."
+          : "Your 95% share goes to the bank account you connect with Stripe.";
+      connectBankBtn.hidden = ready;
+      connectBankBtn.textContent = connected ? "Finish Bank Setup" : "Connect Bank Account";
+    }
+
+    /* Back from Stripe's hosted sign-up (return_url ends in ?stripe=return). */
+    async function handleStripeReturn(user) {
+      if (!/[?&]stripe=return(&|$)/.test(location.search)) return;
+      try {
+        history.replaceState(null, "", location.pathname + location.hash);
+      } catch (err) {
+        // Some browsers refuse replaceState on file:// pages; the parameter
+        // then simply stays in the address bar.
+      }
+      if (user.role === "driver") {
+        const fresh = await refreshProfile();
+        if (fresh && fresh.stripePayoutsEnabled === true) {
+          showToast("Bank account connected \u2014 you're ready to get paid.");
+        } else {
+          showToast("Bank setup received. Stripe may take a moment to confirm your details.");
+        }
+      } else if (riderPayment && (riderPayment.status === "processing" || riderPayment.started)) {
+        checkRiderPayment(true);
+      }
+    }
+
+    // Stripe.js is only needed once a card is actually being entered.
+    function loadStripe() {
+      if (window.Stripe) return Promise.resolve(window.Stripe(STRIPE_PUBLISHABLE_KEY));
+      if (!stripeScriptPromise) {
+        stripeScriptPromise = new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://js.stripe.com/v3/";
+          script.async = true;
+          script.onload = () => {
+            if (window.Stripe) resolve(window.Stripe(STRIPE_PUBLISHABLE_KEY));
+            else reject(new Error("Stripe's card form didn't load. Check your connection and try again."));
+          };
+          script.onerror = () => {
+            stripeScriptPromise = null;
+            reject(new Error("Can't load Stripe's card form. Check your connection and try again."));
+          };
+          document.head.appendChild(script);
+        });
+      }
+      return stripeScriptPromise;
+    }
+
+    function showPaymentError(message) {
+      paymentError.textContent = message;
+      paymentError.classList.add("visible");
+    }
+
+    function hidePaymentError() {
+      paymentError.classList.remove("visible");
+    }
+
+    async function openPaymentModal() {
+      const p = riderPayment;
+      if (!p || paymentBusy) return;
+      if (p.status === "paid" || p.status === "processing") {
+        checkRiderPayment();
+        return;
+      }
+      const session = ++paymentSession;
+      // A pending rating waits until the payment dialog is closed again.
+      if (reviewRide) reviewModal.hidden = true;
+      paymentBusy = true;
+      paymentPhase = "loading";
+      renderRiderPayment();
+      paymentRoute.textContent = (p.pickup || "") + " \u2192 " + (p.dropoff || "");
+      paymentAmount.textContent = fmt(p.amount);
+      hidePaymentError();
+      paymentSubmitBtn.disabled = true;
+      paymentSubmitBtn.textContent = "Pay";
+      paymentElementHost.textContent = "Loading the card form\u2026";
+      paymentModal.hidden = false;
+      try {
+        const [stripeClient, data] = await Promise.all([
+          loadStripe(),
+          apiRequest("POST", "/api/stripe/pay", { rideId: p.rideId })
+        ]);
+        if (session !== paymentSession) return;
+        if (data.status === "paid") {
+          applyRiderPaymentSummary(data);
+          paymentPhase = null;
+          closePaymentModal();
+          showToast("Payment Complete \u2713");
+          return;
+        }
+        if (!data.clientSecret) throw new Error("The card payment couldn't be started. Try again.");
+        p.started = true;
+        storeRiderPayment();
+        stripeApi = stripeClient;
+        paymentElementHost.textContent = "";
+        const elements = stripeClient.elements({
+          clientSecret: data.clientSecret,
+          amount: Math.round(Number(data.amount) * 100),   // smallest currency unit
+          currency: String(data.currency || "usd").toLowerCase()
+        });
+        const element = elements.create("payment");
+        element.on("change", (event) => {
+          paymentSubmitBtn.disabled = paymentBusy || !event.complete;
+          if (event.error) showPaymentError(event.error.message);
+          else hidePaymentError();
+        });
+        element.mount(paymentElementHost);
+        paymentElements = elements;
+        paymentElement = element;
+      } catch (err) {
+        if (session === paymentSession) {
+          paymentElementHost.textContent = "";   // no card form follows: show the reason alone
+          showPaymentError(err.message);
+        }
+      } finally {
+        if (session === paymentSession) {
+          paymentBusy = false;
+          paymentPhase = null;
+          renderRiderPayment();
+        }
+      }
+    }
+
+    function closePaymentModal() {
+      if (paymentPhase === "confirming") return; // a payment is being made right now
+      paymentSession += 1;
+      if (paymentElement) {
+        try { paymentElement.destroy(); } catch (err) { /* already unmounted */ }
+        paymentElement = null;
+      }
+      paymentElements = null;
+      paymentModal.hidden = true;
+      hidePaymentError();
+      paymentElementHost.textContent = "";
+      paymentBusy = false;
+      paymentPhase = null;
+      // A rating that waited behind the payment dialog gets the floor back.
+      if (reviewRide && requestModal.hidden) reviewModal.hidden = false;
+      renderRiderPayment();
+    }
+
+    // Asks the server what Stripe says about this ride's payment.
+    async function fetchRiderPaymentStatus() {
+      const data = await apiRequest("POST", "/api/stripe/confirm", { rideId: riderPayment.rideId });
+      applyRiderPaymentSummary(data);
+      return data;
+    }
+
+    async function checkRiderPayment(quiet) {
+      const p = riderPayment;
+      if (!p) return null;
+      if (p.status === "paid") return "paid";
+      if (paymentBusy) return p.status;
+      paymentBusy = true;
+      renderRiderPayment();
+      try {
+        await fetchRiderPaymentStatus();
+      } catch (err) {
+        if (err.status === 404) {
+          riderPayment = null;  // the server no longer knows this ride
+          storeRiderPayment();
+        } else if (!quiet) {
+          showRiderError(err.message);
+        }
+      } finally {
+        paymentBusy = false;
+        renderRiderPayment();
+      }
+      return riderPayment ? riderPayment.status : null;
+    }
+
+    payNowBtn.addEventListener("click", openPaymentModal);
+    paymentBoxPayBtn.addEventListener("click", () => {
+      if (riderPayment && riderPayment.status === "processing") checkRiderPayment();
+      else openPaymentModal();
+    });
+    paymentBoxDismissBtn.addEventListener("click", () => {
+      if (!riderPayment) return;
+      riderPayment = Object.assign({}, riderPayment, { dismissed: true });
+      storeRiderPayment();
+      renderRiderPayment();
+    });
+    paymentCancelBtn.addEventListener("click", closePaymentModal);
+
+    connectBankBtn.addEventListener("click", async () => {
+      if (connectBankBtn.disabled) return;
+      payoutError.classList.remove("visible");
+      setBusy(connectBankBtn, true, "Connecting\u2026", "");
+      try {
+        const data = await apiRequest("POST", "/api/stripe/onboard", {
+          returnUrl: location.origin + location.pathname + "?stripe=return"
+        });
+        if (!data.url) throw new Error("Stripe didn't return a setup link. Try again.");
+        location.href = data.url;
+      } catch (err) {
+        showSummary(payoutError, err.message);
+        setBusy(connectBankBtn, false, "", "");
+        renderPayouts(accountProfile);
+      }
+    });
+
+    paymentSubmitBtn.addEventListener("click", async () => {
+      const p = riderPayment;
+      if (!p || paymentBusy || !paymentElements) return;
+      paymentBusy = true;
+      paymentPhase = "confirming";
+      paymentSubmitBtn.disabled = true;
+      paymentSubmitBtn.textContent = "Processing\u2026";
+      hidePaymentError();
+      try {
+        const result = await stripeApi.confirmPayment({
+          elements: paymentElements,
+          redirect: "if_required",
+          confirmParams: {
+            return_url: location.origin + location.pathname + "?stripe=return"
+          }
+        });
+        if (result.error && result.error.type === "validation_error") {
+          // Nothing reached Stripe: let the rider fix the card details.
+          showPaymentError(result.error.message);
+        } else {
+          // The server asks Stripe what became of the payment.
+          const data = await fetchRiderPaymentStatus();
+          if (data.status === "paid") {
+            paymentPhase = null;
+            closePaymentModal();
+            showToast("Payment Complete \u2713");
+          } else {
+            showPaymentError(
+              (riderPayment && riderPayment.message) ||
+              (result.error && result.error.message) ||
+              "The payment isn't complete yet. Try again in a moment."
+            );
+          }
+        }
+      } catch (err) {
+        showPaymentError(err.message);
+      } finally {
+        paymentBusy = false;
+        paymentPhase = null;
+        paymentSubmitBtn.textContent = "Pay";
+        paymentSubmitBtn.disabled = true; // the card form re-enables it when complete
+        storeRiderPayment();
+        renderRiderPayment();
+      }
+    });
+
     /* ---------- Simulated driver GPS ----------
        The DRIVER browser pretends to be a GPS unit: every 2 seconds it
        interpolates a position along the route (start -> end coordinates
@@ -1467,6 +2066,10 @@
       getFareBtn.disabled = false;
       goOnlineBtn.disabled = false;
       logoutBtn.disabled = false;
+      connectBankBtn.disabled = false;
+      paymentCancelBtn.disabled = false;
+      paymentBoxDismissBtn.disabled = false;
+      payNowBtn.parentNode.classList.add("ride-actions");
 
       if (session.user) {
         enterApp(session.token, session.user);

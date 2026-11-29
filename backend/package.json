@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node smoke-test.js"
+    "test": "node smoke-test.js",
+    "test:payments": "node payment-test.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
@@ -15,7 +16,8 @@
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.3",
     "pg": "^8.23.1",
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.1",
+    "stripe": "^23.2.0"
   },
   "devDependencies": {
     "socket.io-client": "^4.8.1"

@@ -7,15 +7,23 @@
  *            GET  /api/fare?pickup=&dropoff=  (simulated fair-fare quote)
  *            GET  /api/me                      (own profile, needs a token)
  *            POST /api/reviews                 (rate the other person after a ride)
+ *            POST /api/stripe/onboard          (driver: link to Stripe's sign-up form)
+ *            POST /api/stripe/pay              (rider: start a card payment for a ride)
+ *            POST /api/stripe/confirm          (rider: ask Stripe how the payment went)
+ *            POST /api/stripe/webhook          (Stripe -> FairRide, signed events)
  *            GET /api/health
  *   Socket : every connection must present a valid JWT, see
  *            io(url, { auth: { token } }) below. Events: driver_online,
  *            rider_request, accept_ride, ride_matched, location_update,
- *            ride_complete (answered with review_pending), driver_offline
+ *            ride_complete (answered with review_pending), driver_offline,
+ *            payment_complete, payment_failed, stripe_account_updated
  *
  * Environment:
  *   DATABASE_URL  PostgreSQL connection string (needed for accounts)
  *   JWT_SECRET    Secret used to sign login tokens (needed for accounts)
+ *   STRIPE_SECRET_KEY      Stripe secret key (needed for card payments)
+ *   STRIPE_WEBHOOK_SECRET  Signing secret of the webhook endpoint
+ *   STRIPE_COUNTRY         Country of new Stripe accounts (default US)
  *   PORT          HTTP port (default 3000)
  *
  * The `users`, `rides` and `reviews` tables are created automatically at
@@ -23,17 +31,26 @@
  *
  * Fares are SIMULATED (see calculateFairFare): a baseline "standard
  * rideshare" price, 20% cheaper for riders; drivers keep 95%, platform
- * keeps 5%. No payment processor is integrated — the UI shows the
- * breakdown only, to demonstrate the business model.
+ * keeps 5%. The fare of a ride is computed here, server-side, so the
+ * amount charged is never taken from the client.
+ *
+ * PAYMENTS (Stripe Connect, destination charges): the rider's card is
+ * charged the fair fare on the platform's Stripe account. Stripe keeps
+ * the 5% application fee for FairRide and moves the other 95% to the
+ * driver's connected account, which pays it out to their bank. Stripe's
+ * card-processing fee is billed to the platform on top of that.
+ * A ride only counts as paid when Stripe says so: through the webhook,
+ * or — should a webhook be delayed — through /api/stripe/confirm, which
+ * asks Stripe directly.
  *
  * PRODUCTION NOTES (where real services would plug in):
  *   - calculateFairFare(): replace the baseline formula with a real market
  *     price feed (or your own pricing model).
- *   - rider_request: fares should be recomputed server-side instead of
- *     trusted from the client payload.
+ *   - Payments: refunds and cancellations are not implemented yet;
+ *     reconcile Stripe payouts against the stored rides.
  *   - driver_online / location_update: real GPS from the driver's device;
  *     validate and persist to a datastore instead of in-memory Maps.
- *   - Payments: integrate Stripe Connect (or similar) for the 95/5 split.
+ *   - Payment receipts are not emailed; they live in the Stripe dashboard.
  *   - /api/reviews: comments would be screened before anyone else sees them.
  *
  * Run from this directory:   node server.js   (listens on :3000)
@@ -49,10 +66,14 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const { Pool } = require("pg");
 const { randomUUID } = require("crypto");
+const Stripe = require("stripe");
 
 const app = express();
 app.use(cors()); // the frontend is served from another origin (localhost in development, Netlify in production)
-app.use(express.json({ limit: "32kb" })); // request bodies for the account and review routes
+// Stripe signs the exact bytes of its webhook requests, so that route is
+// registered before the JSON parser and receives the raw body.
+app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), handleStripeWebhook);
+app.use(express.json({ limit: "32kb" })); // request bodies for the account, review and payment routes
 
 const httpServer = http.createServer(app);
 // socket.io also serves its browser client at /socket.io/socket.io.js,
@@ -167,6 +188,29 @@ async function calculateFairFare(pickup, dropoff) {
   };
 }
 
+// A quote is deterministic per route and is needed twice in a row — when
+// the rider asks for it and again when the ride is requested (the fare is
+// recomputed server-side because it is the amount they will be charged) —
+// so results are remembered briefly instead of geocoding the same route
+// again. Bounded: the oldest entry is dropped when the limit is reached.
+const fareCache = new Map();
+const FARE_CACHE_TTL_MS = 10 * 60 * 1000;
+const FARE_CACHE_MAX = 300;
+
+async function calculateFairFareCached(pickup, dropoff) {
+  const key = fareCacheKey(pickup, dropoff);
+  const hit = fareCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.value;
+  const value = await calculateFairFare(pickup, dropoff);
+  if (fareCache.size >= FARE_CACHE_MAX) fareCache.delete(fareCache.keys().next().value);
+  fareCache.set(key, { value, expiresAt: Date.now() + FARE_CACHE_TTL_MS });
+  return value;
+}
+
+function fareCacheKey(pickup, dropoff) {
+  return pickup.trim().toLowerCase() + "\u2192" + dropoff.trim().toLowerCase();
+}
+
 /* ------------------------------------------------------------------ */
 /* Accounts: PostgreSQL (pg) + JWT                                     */
 /* ------------------------------------------------------------------ */
@@ -197,6 +241,11 @@ const TLS_URL_PARAMS = ["ssl", "sslmode", "sslcert", "sslkey", "sslrootcert", "s
  *            /api/reviews knows who took part.
  *   reviews  what one person said about the other after a ride; each side
  *            of a ride can review once.
+ *
+ * Payments add to that: users.stripe_account_id and
+ * users.stripe_payouts_enabled (a driver's connected Stripe account) and,
+ * on rides, payment_intent_id, payment_status
+ * (unpaid -> processing -> paid | failed) and paid_at.
  */
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -221,7 +270,7 @@ const SCHEMA_STATEMENTS = [
      dropoff      TEXT NOT NULL,
      fare         JSONB NOT NULL,
      matched_at   TIMESTAMPTZ NOT NULL,
-     completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+     completed_at TIMESTAMPTZ
    )`,
   `CREATE TABLE IF NOT EXISTS reviews (
      id          SERIAL PRIMARY KEY,
@@ -233,7 +282,23 @@ const SCHEMA_STATEMENTS = [
      created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
      UNIQUE (ride_id, reviewer_id)
    )`,
-  "CREATE INDEX IF NOT EXISTS reviews_reviewee_idx ON reviews (reviewee_id)"
+  "CREATE INDEX IF NOT EXISTS reviews_reviewee_idx ON reviews (reviewee_id)",
+  // --- payments (Stripe Connect) ---
+  // The driver's connected Stripe account; NULL until the driver starts
+  // the Stripe sign-up. stripe_payouts_enabled mirrors Stripe's own flag
+  // so the dashboard can say whether payouts are ready.
+  "ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_account_id TEXT",
+  "ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_payouts_enabled BOOLEAN",
+  // A ride gets its row as soon as the rider pays, which can be before the
+  // ride ends, so completed_at is nullable: NULL means still in progress.
+  // (Databases created before payments existed filled it in by default.)
+  "ALTER TABLE rides ALTER COLUMN completed_at DROP DEFAULT",
+  "ALTER TABLE rides ALTER COLUMN completed_at DROP NOT NULL",
+  "ALTER TABLE rides ADD COLUMN IF NOT EXISTS payment_intent_id TEXT",
+  "ALTER TABLE rides ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'unpaid'",
+  "ALTER TABLE rides ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ",
+  "CREATE UNIQUE INDEX IF NOT EXISTS rides_payment_intent_idx " +
+    "ON rides (payment_intent_id) WHERE payment_intent_id IS NOT NULL"
 ];
 
 let pool = null;             // pg Pool; null when DATABASE_URL is missing or unusable
@@ -415,15 +480,23 @@ function readLogin(body) {
   return { email, password };
 }
 
+/** The ride id of a request body ({ rideId }). */
+function readRideId(body) {
+  const rideId = body && typeof body === "object"
+    ? String(body.rideId == null ? "" : body.rideId).trim()
+    : "";
+  if (!rideId || rideId.length > 64) {
+    throw new HttpError(400, "Send the id of the ride.");
+  }
+  return rideId;
+}
+
 /** Validates the body of /api/reviews: rideId, rating, optional comment. */
 function readReview(body) {
   if (!body || typeof body !== "object") {
     throw new HttpError(400, "Send rideId, rating and comment as JSON.");
   }
-  const rideId = String(body.rideId == null ? "" : body.rideId).trim();
-  if (!rideId || rideId.length > 64) {
-    throw new HttpError(400, "Send the id of the ride you are reviewing.");
-  }
+  const rideId = readRideId(body);
   const rating = body.rating;
   if (typeof rating !== "number" || !Number.isInteger(rating) || rating < 1 || rating > 5) {
     throw new HttpError(400, "Rating must be a whole number from 1 to 5.");
@@ -446,7 +519,13 @@ function ratingSummary(row) {
 /** The account as sent to the client — never the password hash. */
 function publicUser(row) {
   const { id, name, email, role, created_at: createdAt } = row;
-  return { id, name, email, role, createdAt, ...ratingSummary(row) };
+  return {
+    id, name, email, role, createdAt,
+    ...ratingSummary(row),
+    // Drivers only: the Stripe account that receives their 95%.
+    stripeAccountId: role === "driver" ? row.stripe_account_id || null : null,
+    stripePayoutsEnabled: role === "driver" ? Boolean(row.stripe_payouts_enabled) : false
+  };
 }
 
 /** Database errors carry a SQLSTATE or system code and mean "try later" (503). */
@@ -458,6 +537,297 @@ function sendAccountError(res, route, err) {
   return res.status(503).json({
     error: "The account database is unavailable right now. Please try again shortly."
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Payments: Stripe Connect, destination charges                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * How the money moves for one ride:
+ *   1. The rider's card is charged the fair fare on the platform's
+ *      Stripe account (a PaymentIntent with transfer_data.destination).
+ *   2. Stripe keeps application_fee_amount — the 5% platform fee.
+ *   3. Stripe moves the remaining 95% to the driver's connected account,
+ *      which pays it out to the driver's bank.
+ * Stripe's own card-processing fee is billed to the platform on top, so
+ * it comes out of the platform's 5%.
+ */
+
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || null;
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || null;
+const STRIPE_COUNTRY = process.env.STRIPE_COUNTRY || "US";
+const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
+
+/** Throws 503 unless this server can take payments. */
+function requirePayments() {
+  requireAccounts(); // payments are recorded next to the accounts
+  if (!stripe) {
+    throw new HttpError(503,
+      "Card payments aren't configured on this server: set STRIPE_SECRET_KEY.");
+  }
+}
+
+/** Dollars -> whole cents, the unit Stripe uses. */
+const toCents = (amount) => Math.round(Number(amount) * 100);
+
+/** Reads { returnUrl }: the page Stripe sends the driver back to after sign-up. */
+function readReturnUrl(body) {
+  const raw = body && typeof body.returnUrl === "string" ? body.returnUrl.trim() : "";
+  let url = null;
+  try { url = new URL(raw); } catch (err) { url = null; }
+  const isLocal = url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && isLocal))) {
+    throw new HttpError(400, "Send returnUrl: an https:// page, or http://localhost in development.");
+  }
+  return url.toString();
+}
+
+/**
+ * The ride behind a payment request: the live one from memory, otherwise
+ * the stored row (the ride has ended). Only its rider may act on it.
+ */
+async function loadPayableRide(rideId, userId) {
+  for (const ride of activeRides.values()) {
+    if (ride.rideId !== rideId) continue;
+    if (ride.riderUserId !== userId) {
+      throw new HttpError(403, "Only the rider of this ride can pay for it.");
+    }
+    return ride;
+  }
+  await ensureSchema();
+  const { rows } = await pool.query("SELECT * FROM rides WHERE id = $1", [rideId]);
+  const row = rows[0];
+  if (!row) throw new HttpError(404, "That ride wasn't found.");
+  if (row.rider_id !== userId) {
+    throw new HttpError(403, "Only the rider of this ride can pay for it.");
+  }
+  return {
+    rideId: row.id,
+    riderUserId: row.rider_id,
+    driverUserId: row.driver_id,
+    pickup: row.pickup,
+    dropoff: row.dropoff,
+    fare: row.fare,
+    startedAt: row.matched_at,
+    paymentIntentId: row.payment_intent_id,
+    paymentStatus: row.payment_status,
+    paidAt: row.paid_at
+  };
+}
+
+/** What the client is told about a ride's payment. */
+function paymentSummary(ride, extra = {}) {
+  const fare = ride.fare && typeof ride.fare === "object" ? ride.fare : {};
+  return {
+    rideId: ride.rideId,
+    status: ride.paymentStatus || "unpaid",
+    paymentIntentId: ride.paymentIntentId || null,
+    amount: fare.fairFare,
+    currency: fare.currency || "USD",
+    driverShare: fare.driverShare,
+    platformFee: fare.platformFee,
+    paidAt: ride.paidAt || null,
+    ...extra
+  };
+}
+
+/**
+ * Remembers a payment attempt. The ride's row is created here if the ride
+ * is still in progress, so the payment can be traced to the ride even
+ * when the ride ends later.
+ */
+async function storePayment(ride, intentId, status) {
+  await ensureSchema();
+  const fare = ride.fare && typeof ride.fare === "object" ? ride.fare : {};
+  await pool.query(
+    "INSERT INTO rides (id, rider_id, driver_id, pickup, dropoff, fare, matched_at, payment_intent_id, payment_status) " +
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) " +
+    "ON CONFLICT (id) DO UPDATE SET " +
+    "payment_intent_id = EXCLUDED.payment_intent_id, payment_status = EXCLUDED.payment_status",
+    [ride.rideId, ride.riderUserId, ride.driverUserId, ride.pickup, ride.dropoff,
+      JSON.stringify(fare), new Date(ride.startedAt || Date.now()), intentId, status]
+  );
+}
+
+/**
+ * Records a successful payment. The ride is marked paid and both people
+ * are told in real time; a repeated notification is harmless.
+ */
+async function markRidePaid(intent) {
+  const intentId = intent.id;
+  const payload = {
+    rideId: null,
+    status: "paid",
+    paymentIntentId: intentId,
+    amount: intent.amount / 100,
+    currency: String(intent.currency || "usd").toUpperCase(),
+    amountReceived: (intent.amount_received || 0) / 100,
+    applicationFeeAmount: (intent.application_fee_amount || 0) / 100,
+    driverShare: (intent.amount - (intent.application_fee_amount || 0)) / 100
+  };
+
+  await ensureSchema();
+  let row = (await pool.query(
+    "UPDATE rides SET payment_status = 'paid', paid_at = COALESCE(paid_at, NOW()) " +
+    "WHERE payment_intent_id = $1 RETURNING id, rider_id, driver_id",
+    [intentId]
+  )).rows[0];
+  if (!row && intent.metadata && intent.metadata.rideId) {
+    // The notification arrived before /api/stripe/pay stored the intent id.
+    row = (await pool.query(
+      "UPDATE rides SET payment_status = 'paid', payment_intent_id = $1, paid_at = COALESCE(paid_at, NOW()) " +
+      "WHERE id = $2 RETURNING id, rider_id, driver_id",
+      [intentId, intent.metadata.rideId]
+    )).rows[0];
+  }
+  if (!row) {
+    console.warn("Stripe reported a payment that matches no FairRide ride:", intentId);
+    return null;
+  }
+
+  payload.rideId = row.id;
+  for (const ride of activeRides.values()) {
+    if (ride.paymentIntentId === intentId) {
+      ride.paymentStatus = "paid";
+      ride.paidAt = ride.paidAt || new Date().toISOString();
+    }
+  }
+  emitToUser(row.rider_id, "payment_complete", payload);
+  emitToUser(row.driver_id, "payment_complete", payload);
+  return payload;
+}
+
+/** A declined card: the ride's payment goes back to "not paid" and the rider is told. */
+async function markRideFailed(intent) {
+  const intentId = intent.id;
+  for (const ride of activeRides.values()) {
+    if (ride.paymentIntentId === intentId) ride.paymentStatus = "failed";
+  }
+  await ensureSchema();
+  const { rows } = await pool.query(
+    "UPDATE rides SET payment_status = 'failed' " +
+    "WHERE payment_intent_id = $1 AND payment_status <> 'paid' " +
+    "RETURNING id, rider_id",
+    [intentId]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const payload = {
+    rideId: row.id,
+    status: "failed",
+    paymentIntentId: intentId,
+    message: (intent.last_payment_error && intent.last_payment_error.message) ||
+      "The card was declined."
+  };
+  emitToUser(row.rider_id, "payment_failed", payload);
+  return payload;
+}
+
+/**
+ * Keeps a driver's payout flag current: asks Stripe whether payouts are
+ * enabled for the connected account and remembers a change to "yes".
+ */
+async function refreshStripeStatus(row) {
+  if (!row.stripe_account_id || row.stripe_payouts_enabled || !stripe) return row;
+  try {
+    const account = await stripe.accounts.retrieve(row.stripe_account_id);
+    // Recipient accounts may report readiness through the transfers capability.
+    const transfersActive = Boolean(account.capabilities && account.capabilities.transfers === "active");
+    if (!account.payouts_enabled && !transfersActive) return row;
+    await pool.query("UPDATE users SET stripe_payouts_enabled = TRUE WHERE id = $1", [row.id]);
+    return { ...row, stripe_payouts_enabled: true };
+  } catch (err) {
+    console.error("Could not refresh the Stripe account status:", err.message);
+    return row;
+  }
+}
+
+/** Stripe failures become 502 with a message the UI can show as it is. */
+function sendPaymentError(res, route, err) {
+  if (err instanceof HttpError) {
+    return res.status(err.status).json({ error: err.message });
+  }
+  if (err && typeof err.type === "string" && err.type.startsWith("Stripe")) {
+    console.error(`Payment route ${route} failed at Stripe:`, err.code || "", err.message);
+    let message = err.message.replace(/\s*\(Request [^)]*\)\s*$/, "").trim();
+    if (err.code === "account_creation_losses_collector_unavailable") {
+      message = "Stripe refused to create the driver's account because this platform " +
+        "isn't set up for destination charges yet. In the Stripe dashboard open " +
+        "Settings > Connect > Platform profile, set Funds flow to Destination " +
+        "charges and acknowledge the negative balance liability.";
+    } else if (err.code === "insufficient_capabilities_for_transfer") {
+      message = "This driver's Stripe account can't receive money yet. " +
+        "The driver has to finish the Stripe sign-up first.";
+    }
+    return res.status(502).json({ error: message });
+  }
+  return sendAccountError(res, route, err);
+}
+
+/**
+ * POST /api/stripe/webhook — Stripe -> FairRide.
+ * The body is the exact bytes Stripe signed. Only events whose signature
+ * matches STRIPE_WEBHOOK_SECRET are acted on; a failed event answers 500
+ * so that Stripe sends it again later.
+ *   payment_intent.succeeded        ride marked paid, both people notified
+ *   payment_intent.payment_failed   rider told the card was declined
+ *   account.updated                 driver's payout readiness refreshed
+ *   account.deauthorized            driver's Stripe account forgotten
+ */
+async function handleStripeWebhook(req, res) {
+  if (!STRIPE_WEBHOOK_SECRET || !stripe) {
+    return res.status(503).json({
+      error: "The webhook isn't configured on this server: set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET."
+    });
+  }
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body, req.headers["stripe-signature"], STRIPE_WEBHOOK_SECRET
+    );
+  } catch (err) {
+    console.error("Stripe webhook rejected:", err.message);
+    return res.status(400).json({ error: "Invalid Stripe webhook signature." });
+  }
+  try {
+    await handleStripeEvent(event);
+    return res.json({ received: true });
+  } catch (err) {
+    console.error("Stripe webhook event failed:", event.type, err.message);
+    return res.status(500).json({ error: "Could not process the event; Stripe will retry." });
+  }
+}
+
+async function handleStripeEvent(event) {
+  const data = event.data && event.data.object;
+  if (!data || typeof data !== "object") return;
+
+  if (event.type === "payment_intent.succeeded") {
+    await markRidePaid(data);
+  } else if (event.type === "payment_intent.payment_failed") {
+    await markRideFailed(data);
+  } else if (event.type === "account.updated" && data.id) {
+    const payoutsEnabled = Boolean(data.payouts_enabled || (data.capabilities && data.capabilities.transfers === "active"));
+    await ensureSchema();
+    const { rows } = await pool.query(
+      "UPDATE users SET stripe_payouts_enabled = $1 WHERE stripe_account_id = $2 RETURNING id",
+      [payoutsEnabled, data.id]
+    );
+    for (const row of rows) {
+      emitToUser(row.id, "stripe_account_updated", { connected: true, payoutsEnabled });
+    }
+  } else if (event.type === "account.deauthorized" && data.id) {
+    await ensureSchema();
+    const { rows } = await pool.query(
+      "UPDATE users SET stripe_account_id = NULL, stripe_payouts_enabled = FALSE " +
+      "WHERE stripe_account_id = $1 RETURNING id",
+      [data.id]
+    );
+    for (const row of rows) {
+      emitToUser(row.id, "stripe_account_updated", { connected: false, payoutsEnabled: false });
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -499,7 +869,7 @@ app.post("/api/register", async (req, res) => {
     const { rows } = await pool.query(
       "INSERT INTO users (name, email, password_hash, role, created_at) " +
       "VALUES ($1, $2, $3, $4, NOW()) " +
-      "RETURNING id, name, email, role, created_at, average_rating, total_rides",
+      "RETURNING id, name, email, role, created_at, average_rating, total_rides, stripe_account_id, stripe_payouts_enabled",
       [name, email, passwordHash, role]
     );
     const user = rows[0];
@@ -523,7 +893,7 @@ app.post("/api/login", async (req, res) => {
     requireAccounts();
     await ensureSchema();
     const { rows } = await pool.query(
-      "SELECT id, name, email, role, password_hash, created_at, average_rating, total_rides " +
+      "SELECT id, name, email, role, password_hash, created_at, average_rating, total_rides, stripe_account_id, stripe_payouts_enabled " +
         "FROM users WHERE email = $1",
       [email]
     );
@@ -541,17 +911,18 @@ app.post("/api/login", async (req, res) => {
   }
 });
 
-/** GET /api/me — the signed-in account with its rating summary. */
+/** GET /api/me — the signed-in account with its rating summary and payout status. */
 app.get("/api/me", requireAuth, async (req, res) => {
   try {
     await ensureSchema();
     const { rows } = await pool.query(
-      "SELECT id, name, email, role, created_at, average_rating, total_rides " +
+      "SELECT id, name, email, role, created_at, average_rating, total_rides, stripe_account_id, stripe_payouts_enabled " +
       "FROM users WHERE id = $1",
       [req.user.id]
     );
     if (!rows[0]) throw new HttpError(404, "This account no longer exists.");
-    return res.json({ user: publicUser(rows[0]) });
+    const me = await refreshStripeStatus(rows[0]);
+    return res.json({ user: publicUser(me) });
   } catch (err) {
     if (err instanceof HttpError) {
       return res.status(err.status).json({ error: err.message });
@@ -630,6 +1001,172 @@ app.post("/api/reviews", requireAuth, async (req, res) => {
   }
 });
 
+/**
+ * POST /api/stripe/onboard  { returnUrl }   (drivers only)
+ * Creates the driver's Stripe account once and returns a short-lived link
+ * to Stripe's hosted sign-up form, where the driver enters their bank
+ * details. Stripe sends the driver back to returnUrl.
+ */
+app.post("/api/stripe/onboard", requireAuth, async (req, res) => {
+  try {
+    if (req.user.role !== "driver") {
+      throw new HttpError(403, "Only drivers can connect a bank account.");
+    }
+    requirePayments();
+    const returnUrl = readReturnUrl(req.body);
+    await ensureSchema();
+    const { rows } = await pool.query(
+      "SELECT name, email, stripe_account_id FROM users WHERE id = $1",
+      [req.user.id]
+    );
+    const user = rows[0];
+    if (!user) throw new HttpError(404, "This account no longer exists.");
+
+    let accountId = user.stripe_account_id || null;
+    if (accountId) {
+      try {
+        await stripe.accounts.retrieve(accountId);
+      } catch (err) {
+        if (err.code !== "resource_missing") throw err;
+        accountId = null; // closed on Stripe's side: start over
+      }
+    }
+    if (!accountId) {
+      // An Express account that only receives money ("recipient"), with
+      // the platform — not Stripe — responsible for losses and fees, which
+      // is what destination charges require.
+      const account = await stripe.v2.core.accounts.create({
+        contact_email: user.email,
+        display_name: user.name,
+        identity: { country: STRIPE_COUNTRY },
+        dashboard: "express",
+        defaults: {
+          responsibilities: { losses_collector: "application", fees_collector: "application" }
+        },
+        configuration: {
+          recipient: {
+            capabilities: { stripe_balance: { stripe_transfers: { requested: true } } }
+          }
+        },
+        metadata: { fairrideUserId: String(req.user.id) }
+      });
+      accountId = account.id;
+      await pool.query(
+        "UPDATE users SET stripe_account_id = $1, stripe_payouts_enabled = FALSE WHERE id = $2",
+        [accountId, req.user.id]
+      );
+    }
+
+    const link = await stripe.v2.core.accountLinks.create({
+      account: accountId,
+      use_case: {
+        type: "account_onboarding",
+        account_onboarding: { return_url: returnUrl, refresh_url: returnUrl }
+      }
+    });
+    return res.json({ url: link.url, accountId });
+  } catch (err) {
+    return sendPaymentError(res, "/api/stripe/onboard", err);
+  }
+});
+
+/**
+ * POST /api/stripe/pay  { rideId }   (the ride's rider only)
+ * Creates — or reuses — a Stripe PaymentIntent for the ride's fare on the
+ * platform's account. Stripe takes the 5% application fee for FairRide
+ * and transfers the other 95% to the driver's connected account. The
+ * response carries the client secret the frontend gives Stripe Elements.
+ */
+app.post("/api/stripe/pay", requireAuth, async (req, res) => {
+  try {
+    requirePayments();
+    const ride = await loadPayableRide(readRideId(req.body), req.user.id);
+    if (ride.paymentStatus === "paid") return res.json(paymentSummary(ride));
+
+    const fare = ride.fare && typeof ride.fare === "object" ? ride.fare : {};
+    const amount = toCents(fare.fairFare);
+    const applicationFeeAmount = toCents(fare.platformFee);
+    if (!(amount > 0) || !(applicationFeeAmount >= 0) || applicationFeeAmount > amount) {
+      throw new HttpError(502, "This ride has no usable fare, so it can't be paid by card.");
+    }
+    const driver = (await pool.query(
+      "SELECT stripe_account_id FROM users WHERE id = $1",
+      [ride.driverUserId]
+    )).rows[0];
+    if (!driver || !driver.stripe_account_id) {
+      throw new HttpError(409,
+        "This driver hasn't connected their bank account yet, so the ride can't be paid by card.");
+    }
+
+    // An earlier attempt for the same ride is reused rather than charged again.
+    let intent = ride.paymentIntentId
+      ? await stripe.paymentIntents.retrieve(ride.paymentIntentId)
+      : null;
+    if (intent && intent.status === "succeeded") {
+      await markRidePaid(intent);
+      ride.paymentStatus = "paid";
+      return res.json(paymentSummary(ride));
+    }
+    if (intent && intent.status === "canceled") intent = null;
+    if (!intent) {
+      intent = await stripe.paymentIntents.create({
+        amount,
+        currency: String(fare.currency || "USD").toLowerCase(),
+        application_fee_amount: applicationFeeAmount,
+        transfer_data: { destination: driver.stripe_account_id },
+        automatic_payment_methods: { enabled: true },
+        description: `FairRide: ${ride.pickup} to ${ride.dropoff}`.slice(0, 500),
+        metadata: {
+          rideId: ride.rideId,
+          riderId: String(ride.riderUserId),
+          driverId: String(ride.driverUserId)
+        }
+      });
+    }
+
+    ride.paymentIntentId = intent.id;
+    ride.paymentStatus = "processing";
+    await storePayment(ride, intent.id, "processing");
+    return res.json(paymentSummary(ride, { clientSecret: intent.client_secret }));
+  } catch (err) {
+    return sendPaymentError(res, "/api/stripe/pay", err);
+  }
+});
+
+/**
+ * POST /api/stripe/confirm  { rideId }   (the ride's rider only)
+ * Asks Stripe what became of the ride's payment. The webhook is what
+ * normally confirms a payment; this is the fallback for a delayed or
+ * missing webhook and for a card check that sent the rider away from
+ * the page and back.
+ */
+app.post("/api/stripe/confirm", requireAuth, async (req, res) => {
+  try {
+    requirePayments();
+    const ride = await loadPayableRide(readRideId(req.body), req.user.id);
+    if (ride.paymentStatus === "paid") return res.json(paymentSummary(ride));
+    if (!ride.paymentIntentId) {
+      throw new HttpError(409, "No payment was started for this ride.");
+    }
+    const intent = await stripe.paymentIntents.retrieve(ride.paymentIntentId);
+    let extra = {};
+    if (intent.status === "succeeded") {
+      await markRidePaid(intent);
+      ride.paymentStatus = "paid";
+      ride.paidAt = ride.paidAt || new Date().toISOString();
+    } else if (intent.status === "requires_payment_method" || intent.status === "canceled") {
+      const failed = await markRideFailed(intent);
+      ride.paymentStatus = "failed";
+      extra = {
+        message: (failed && failed.message) || "The card was declined. Try another card."
+      };
+    }
+    return res.json(paymentSummary(ride, extra));
+  } catch (err) {
+    return sendPaymentError(res, "/api/stripe/confirm", err);
+  }
+});
+
 app.get("/api/fare", async (req, res) => {
   const pickup = String(req.query.pickup || "").trim();
   const dropoff = String(req.query.dropoff || "").trim();
@@ -646,7 +1183,7 @@ app.get("/api/fare", async (req, res) => {
   }
 
   try {
-    const fare = await calculateFairFare(pickup, dropoff);
+    const fare = await calculateFairFareCached(pickup, dropoff);
     return res.json(fare);
   } catch (err) {
     if (err instanceof HttpError) {
@@ -661,6 +1198,7 @@ app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
     accounts: Boolean(pool && JWT_SECRET),
+    payments: Boolean(stripe),
     driversOnline: onlineDrivers.size,
     activeRides: activeRides.size,
     pendingRequests: pendingRequests.size
@@ -720,23 +1258,32 @@ function completeRide(riderId, ride) {
     .catch((err) => console.error("Could not record the finished ride:", err.message));
 }
 
-/** Stores a finished ride and counts it for the rider and the driver. */
+/**
+ * Stores a finished ride and counts it for the rider and the driver.
+ * The row may already exist — it is created as soon as the rider pays,
+ * which can be during the trip — so an existing row is only marked
+ * completed, and a ride is counted exactly once.
+ */
 async function recordRide(ride) {
   await ensureSchema();
   const fare = ride.fare && typeof ride.fare === "object" ? ride.fare : {};
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query(
-      "INSERT INTO rides (id, rider_id, driver_id, pickup, dropoff, fare, matched_at) " +
-      "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    const stored = await client.query(
+      "INSERT INTO rides (id, rider_id, driver_id, pickup, dropoff, fare, matched_at, completed_at) " +
+      "VALUES ($1, $2, $3, $4, $5, $6, $7, NOW()) " +
+      "ON CONFLICT (id) DO UPDATE SET completed_at = NOW() WHERE rides.completed_at IS NULL " +
+      "RETURNING id",
       [ride.rideId, ride.riderUserId, ride.driverUserId, ride.pickup, ride.dropoff,
         JSON.stringify(fare), new Date(ride.startedAt)]
     );
-    await client.query(
-      "UPDATE users SET total_rides = total_rides + 1 WHERE id = ANY($1::int[])",
-      [[ride.riderUserId, ride.driverUserId]]
-    );
+    if (stored.rows.length) {
+      await client.query(
+        "UPDATE users SET total_rides = total_rides + 1 WHERE id = ANY($1::int[])",
+        [[ride.riderUserId, ride.driverUserId]]
+      );
+    }
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
@@ -759,14 +1306,18 @@ function emitReviewPending(riderId, ride) {
   });
 }
 
-/** Pushes a changed rating summary to every open socket of that account. */
-function notifyProfileUpdate(userId, row) {
-  const summary = ratingSummary(row || {});
+/** Sends an event to every open socket of one account. */
+function emitToUser(userId, event, payload) {
   for (const open of io.sockets.sockets.values()) {
     if (open.data.user && open.data.user.id === userId) {
-      open.emit("profile_updated", summary);
+      open.emit(event, payload);
     }
   }
+}
+
+/** Pushes a changed rating summary to every open socket of that account. */
+function notifyProfileUpdate(userId, row) {
+  emitToUser(userId, "profile_updated", ratingSummary(row || {}));
 }
 
 /**
@@ -845,7 +1396,10 @@ io.on("connection", (socket) => {
         pickup: request.pickup,
         dropoff: request.dropoff,
         fare: request.fare,
-        startedAt: Date.now()
+        startedAt: Date.now(),
+        paymentStatus: "unpaid",  // unpaid -> processing -> paid | failed
+        paymentIntentId: null,
+        paidAt: null
       };
       activeRides.set(riderId, ride);
       driver.busy = true;
@@ -880,8 +1434,41 @@ io.on("connection", (socket) => {
 
   /* ---- rider events ---- */
 
-  socket.on("rider_request", (payload = {}) => {
+  socket.on("rider_request", async (payload = {}) => {
     if (user.role !== "rider") return; // the role comes from the account
+
+    const pickup = String(payload.pickup || "").trim().slice(0, 200);
+    const dropoff = String(payload.dropoff || "").trim().slice(0, 200);
+    if (!pickup || !dropoff) {
+      socket.emit("ride_request_failed", {
+        message: "Enter a pickup and a dropoff address first."
+      });
+      return;
+    }
+    if (activeRides.has(socket.id) || pendingRequests.has(socket.id)) return;
+    if (onlineDrivers.size === 0) {
+      socket.emit("no_drivers", {
+        message: "No drivers are online right now. Try again in a moment."
+      });
+      return;
+    }
+
+    // The fare is computed here, never taken from the client: it is the
+    // amount the rider will be charged. It is deterministic, so it equals
+    // the quote /api/fare gave for the same route.
+    let fare;
+    try {
+      fare = await calculateFairFareCached(pickup, dropoff);
+    } catch (err) {
+      socket.emit("ride_request_failed", {
+        message: err instanceof HttpError
+          ? err.message
+          : "This route couldn't be priced right now. Try again in a moment."
+      });
+      return;
+    }
+    if (!io.sockets.sockets.has(socket.id)) return; // rider left while the route was priced
+    if (activeRides.has(socket.id) || pendingRequests.has(socket.id)) return;
 
     if (onlineDrivers.size === 0) {
       socket.emit("no_drivers", {
@@ -890,15 +1477,13 @@ io.on("connection", (socket) => {
       return;
     }
 
-    // DEMO: fare breakdown arrives from the client (already fetched via
-    // /api/fare). PRODUCTION: recompute server-side here.
     const request = {
       riderSocketId: socket.id,
       riderUserId: user.id,
       riderName: user.name,
-      pickup: String(payload.pickup || "").slice(0, 200),
-      dropoff: String(payload.dropoff || "").slice(0, 200),
-      fare: payload.fare || null,
+      pickup: fare.pickup,
+      dropoff: fare.dropoff,
+      fare,
       requestedAt: Date.now()
     };
     pendingRequests.set(socket.id, request);
@@ -954,5 +1539,12 @@ connectDatabase();
 
 httpServer.listen(PORT, () => {
   console.log(`FairRide backend listening on http://localhost:${PORT}`);
-  console.log("Simulated fares — no payment processor integrated (demo only).");
+  if (stripe) {
+    console.log("Card payments: Stripe connected (destination charges, 95% to the driver).");
+    if (!STRIPE_WEBHOOK_SECRET) {
+      console.warn("STRIPE_WEBHOOK_SECRET is not set — payments are only confirmed through /api/stripe/confirm.");
+    }
+  } else {
+    console.log("Card payments: off (STRIPE_SECRET_KEY is not set) — /api/stripe/* answer 503.");
+  }
 });
