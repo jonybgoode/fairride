@@ -38,8 +38,6 @@ No payment processor is integrated — the breakdown is calculated and displayed
 
 ## Screenshots
 
-> **Note to maintainer:** these two images are placeholders. Take real screenshots of the rider and driver views, save them as `screenshot-rider.png` and `screenshot-driver.png` in the repository root, then commit and push.
-
 ![Rider View](screenshot-rider.png)
 
 ![Driver View](screenshot-driver.png)
