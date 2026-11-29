@@ -927,7 +927,15 @@
       }
       // The token travels in the handshake; the server rejects the socket
       // without a valid one and answers connect_error.
-      socket = io(API_BASE, { auth: { token } });
+      // Retries are slow and jittered, so an unreachable backend (outage,
+      // cold start, or a privacy blocker refusing the request) can't cause
+      // a tight reconnect loop.
+      socket = io(API_BASE, {
+        auth: { token },
+        reconnectionDelay: 2000,      // first retry waits 2 seconds
+        reconnectionDelayMax: 10000,  // retries never wait more than 10 seconds
+        randomizationFactor: 0.5      // every wait varies by +/-50%
+      });
       socket.on("connect", () => {
         appError.hidden = true;
         // A reconnect is a new socket on the server: re-register if needed.
