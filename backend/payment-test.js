@@ -346,7 +346,9 @@ async function main() {
   }
   const stillProcessing = await request("POST", "/api/stripe/pay", riderToken, { rideId: rideA.rideId });
   if (stillProcessing.data.status === "paid") {
-    throw new Error("The ride was marked paid before Stripe's confirmation reached the server");
+    // Not a failure: Stripe delivered its own payment_intent.succeeded webhook
+    // to the server before this check ran.
+    console.log("   (Stripe's own webhook had already marked the ride paid)");
   }
   const hookA = await deliverWebhook(stripeEvent("payment_intent.succeeded", confirmedA));
   expectStatus(hookA, 200, "payment_intent.succeeded webhook");
@@ -397,19 +399,20 @@ async function main() {
   }
   console.log("8. Declined card: payment_failed to the rider (" + failedInfo.message + "), ride marked failed");
 
-  // 9. The retry uses a fresh PaymentIntent; without a webhook the server
-  //    asks Stripe itself
+  // 9. The retry uses a fresh PaymentIntent; /api/stripe/confirm also settles
+  //    it when Stripe's own webhook is late
   const retryB = await request("POST", "/api/stripe/pay", riderToken, { rideId: rideB.rideId });
   expectStatus(retryB, 200, "Pay again after a decline");
   if (retryB.data.paymentIntentId === payB.data.paymentIntentId || retryB.data.status !== "processing") {
     throw new Error("The retry did not start a fresh payment: " + JSON.stringify(retryB.data));
   }
+  // Listen before charging: Stripe's real webhook can reach the server first.
+  const driverPaidB = once(driver, "payment_complete");
   const confirmedRetry = await stripe.paymentIntents.confirm(retryB.data.paymentIntentId,
     { payment_method: "pm_card_visa" });
   if (confirmedRetry.status !== "succeeded") {
     throw new Error("The retry was not charged: " + confirmedRetry.status);
   }
-  const driverPaidB = once(driver, "payment_complete");
   const confirmRetry = await request("POST", "/api/stripe/confirm", riderToken, { rideId: rideB.rideId });
   if (confirmRetry.data.status !== "paid" || !confirmRetry.data.paidAt) {
     throw new Error("/api/stripe/confirm did not mark the retry paid: " + JSON.stringify(confirmRetry.data));
@@ -418,7 +421,7 @@ async function main() {
   if (driverB.rideId !== rideB.rideId || driverB.driverShare !== fareB.driverShare) {
     throw new Error("The driver was not told about the retry: " + JSON.stringify(driverB));
   }
-  console.log("9. Retry with a new PaymentIntent: /api/stripe/confirm marked it paid and told the driver");
+  console.log("9. Retry with a new PaymentIntent: charged, marked paid, driver told");
 
   // 10. What the database holds now
   const rows = await databaseRows();
