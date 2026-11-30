@@ -774,6 +774,7 @@ function sendPaymentError(res, route, err) {
  *   payment_intent.payment_failed   rider told the card was declined
  *   account.updated                 driver's payout readiness refreshed
  *   account.deauthorized            driver's Stripe account forgotten
+ *   account.application.deauthorized the same event under its newer name (event.account names the account)
  */
 async function handleStripeWebhook(req, res) {
   if (!STRIPE_WEBHOOK_SECRET || !stripe) {
@@ -817,12 +818,15 @@ async function handleStripeEvent(event) {
     for (const row of rows) {
       emitToUser(row.id, "stripe_account_updated", { connected: true, payoutsEnabled });
     }
-  } else if (event.type === "account.deauthorized" && data.id) {
+  } else if ((event.type === "account.deauthorized" ||
+            event.type === "account.application.deauthorized") && (data.id || event.account)) {
+    // The newer event carries the application, not the account: the account
+    // is named in event.account.
     await ensureSchema();
     const { rows } = await pool.query(
       "UPDATE users SET stripe_account_id = NULL, stripe_payouts_enabled = FALSE " +
       "WHERE stripe_account_id = $1 RETURNING id",
-      [data.id]
+      [typeof event.account === "string" && event.account.startsWith("acct_") ? event.account : data.id]
     );
     for (const row of rows) {
       emitToUser(row.id, "stripe_account_updated", { connected: false, payoutsEnabled: false });
