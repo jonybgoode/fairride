@@ -33,6 +33,12 @@ const { io } = require("socket.io-client");
 const Stripe = require("stripe");
 
 const BASE = process.env.FAIRRIDE_BASE || "http://localhost:3000";
+
+// Confirming a PaymentIntent from a script needs a return_url (the browser's
+// stripe.confirmPayment always sends one), because the dashboard may enable
+// payment methods that redirect the customer.
+const confirmIntent = (paymentIntentId, params) =>
+  stripe.paymentIntents.confirm(paymentIntentId, Object.assign({ return_url: BASE + "/api/health" }, params));
 const PASSWORD = "correct-horse-battery";
 const PICKUP = "350 5th Ave, New York, NY";
 const DROPOFF = "Grand Central Terminal, New York, NY";
@@ -306,7 +312,7 @@ async function main() {
   const fareA = rideA.fare;
   const amountCents = Math.round(fareA.fairFare * 100);
   const feeCents = Math.round(fareA.platformFee * 100);
-  const paidA = Promise.all([once(rider, "payment_complete"), once(driver, "payment_complete")]);
+  // The payment_complete listeners are registered in step 6, right before the charge.
   const payA = await request("POST", "/api/stripe/pay", riderToken, { rideId: rideA.rideId });
   expectStatus(payA, 200, "Pay during the ride");
   if (payA.data.status !== "processing" || !payA.data.clientSecret || !payA.data.paymentIntentId ||
@@ -339,7 +345,10 @@ async function main() {
   console.log("5. Outsider and driver -> 403; asking again reuses the same PaymentIntent");
 
   // 6. The test card is charged; the webhook marks the ride paid
-  const confirmedA = await stripe.paymentIntents.confirm(intentA.id, { payment_method: "pm_card_visa" });
+  // Listen right before charging: on a slow backend the 20 s wait in once()
+  // would run out if the listeners were registered a whole ride earlier.
+  const paidA = Promise.all([once(rider, "payment_complete"), once(driver, "payment_complete")]);
+  const confirmedA = await confirmIntent(intentA.id, { payment_method: "pm_card_visa" });
   if (confirmedA.status !== "succeeded") {
     throw new Error("The test card was not charged: " + confirmedA.status + " " +
       JSON.stringify(confirmedA.last_payment_error));
@@ -369,9 +378,13 @@ async function main() {
   await endRide(rider, driver);
   const driverAfterA = await request("GET", "/api/me", driverToken);
   const riderAfterA = await request("GET", "/api/me", riderToken);
-  if (driverAfterA.data.user.totalRides !== 1 || riderAfterA.data.user.totalRides !== 1) {
+  // Counted exactly once: one more ride than each account had before (the
+  // test driver may already have finished rides from earlier runs).
+  const ridesBeforeA = { driver: driverUser.totalRides, rider: riderAccount.data.user.totalRides };
+  if (driverAfterA.data.user.totalRides !== ridesBeforeA.driver + 1 ||
+      riderAfterA.data.user.totalRides !== ridesBeforeA.rider + 1) {
     throw new Error("The paid ride was not counted exactly once: driver " +
-      driverAfterA.data.user.totalRides + ", rider " + riderAfterA.data.user.totalRides);
+      driverAfterA.data.user.totalRides + " (was " + ridesBeforeA.driver + "), rider " + riderAfterA.data.user.totalRides);
   }
   console.log("7. Ride ended: stored once, counted once for the rider and the driver");
 
@@ -382,8 +395,15 @@ async function main() {
   const payB = await request("POST", "/api/stripe/pay", riderToken, { rideId: rideB.rideId });
   expectStatus(payB, 200, "Pay after the ride");
   const riderFailed = once(rider, "payment_failed");
-  const declined = await stripe.paymentIntents.confirm(payB.data.paymentIntentId,
-    { payment_method: "pm_card_chargeDeclined" });
+  let declined;
+  try {
+    declined = await confirmIntent(payB.data.paymentIntentId,
+      { payment_method: "pm_card_chargeDeclined" });
+  } catch (err) {
+    // A declined confirm throws; Stripe attaches the PaymentIntent to the error.
+    if (!err.payment_intent) throw err;
+    declined = err.payment_intent;
+  }
   if (declined.status !== "requires_payment_method") {
     throw new Error("The declined test card was not refused: " + declined.status);
   }
@@ -399,16 +419,18 @@ async function main() {
   }
   console.log("8. Declined card: payment_failed to the rider (" + failedInfo.message + "), ride marked failed");
 
-  // 9. The retry uses a fresh PaymentIntent; /api/stripe/confirm also settles
+  // 9. The retry charges the PaymentIntent again; /api/stripe/confirm also settles
   //    it when Stripe's own webhook is late
   const retryB = await request("POST", "/api/stripe/pay", riderToken, { rideId: rideB.rideId });
   expectStatus(retryB, 200, "Pay again after a decline");
-  if (retryB.data.paymentIntentId === payB.data.paymentIntentId || retryB.data.status !== "processing") {
-    throw new Error("The retry did not start a fresh payment: " + JSON.stringify(retryB.data));
+  // A declined PaymentIntent can be retried with another card, so the server
+  // hands back the same one (or a fresh one if Stripe cancelled it).
+  if (!retryB.data.paymentIntentId || retryB.data.status !== "processing") {
+    throw new Error("The retry did not restart the payment: " + JSON.stringify(retryB.data));
   }
   // Listen before charging: Stripe's real webhook can reach the server first.
   const driverPaidB = once(driver, "payment_complete");
-  const confirmedRetry = await stripe.paymentIntents.confirm(retryB.data.paymentIntentId,
+  const confirmedRetry = await confirmIntent(retryB.data.paymentIntentId,
     { payment_method: "pm_card_visa" });
   if (confirmedRetry.status !== "succeeded") {
     throw new Error("The retry was not charged: " + confirmedRetry.status);
@@ -421,7 +443,7 @@ async function main() {
   if (driverB.rideId !== rideB.rideId || driverB.driverShare !== fareB.driverShare) {
     throw new Error("The driver was not told about the retry: " + JSON.stringify(driverB));
   }
-  console.log("9. Retry with a new PaymentIntent: charged, marked paid, driver told");
+  console.log("9. Retry after the decline: charged, marked paid, driver told");
 
   // 10. What the database holds now
   const rows = await databaseRows();
