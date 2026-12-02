@@ -18,15 +18,19 @@ Fares are simulated from a baseline "standard rideshare" estimate for the route 
 FairFare    = baseline × 0.80   // rider pays 20% less
 DriverShare = FairFare × 0.95   // driver keeps 95%
 PlatformFee = FairFare × 0.05   // platform keeps 5%
+ProcessingFee = ceil((2.9% × FairFare + $0.30) / 0.971)   // card fee, paid by the rider
+Total       = FairFare + ProcessingFee   // what the rider pays by card
 ```
 
 | Party | Share | Example — $12.00 baseline trip |
 |---|---|---|
-| Rider pays | 80% of baseline | $9.60 |
-| Driver keeps | 95% of fare | $9.12 |
-| Platform fee | 5% of fare | $0.48 |
+| Rider pays | 80% of baseline (the base fare) | $9.60 |
+| Rider also pays | card processing fee: 2.9% + 30¢, rounded up to the cent | $0.60 |
+| Rider's total | base fare + processing fee | $10.20 |
+| Driver keeps | 95% of the base fare | $9.12 |
+| Platform fee | 5% of the base fare | $0.48 |
 
-The breakdown is shown for every quote and every ride, and the same split is applied when a ride is paid by card: the rider is charged the fare through Stripe, the platform's 5% is taken as Stripe's application fee, and the remaining 95% goes to the driver's own Stripe account (see [Card Payments](#card-payments-stripe-connect)).
+The breakdown is shown for every quote and every ride, and the same split is applied when a ride is paid by card: the rider is charged the base fare plus a card processing fee through Stripe, the platform's 5% and the processing fee are taken as Stripe's application fee, and the remaining 95% of the base fare goes to the driver's own Stripe account (see [Card Payments](#card-payments-stripe-connect)).
 
 ## Features
 
@@ -139,15 +143,17 @@ On Render's free plan the backend sleeps after 15 minutes without traffic, so th
 
 Paying by card is optional and happens **after** a ride. The backend uses Stripe **destination charges**, so each payment splits exactly as the fare model does:
 
-| Party | Gets | Example — $9.60 fare |
+| Party | Gets | Example — $9.60 base fare |
 |---|---|---|
-| Rider pays | the fare | $9.60 |
-| Platform keeps | 5% of the fare (Stripe's `application_fee_amount`) | $0.48 |
-| Driver receives | 95% of the fare, routed to the driver's own Stripe account | $9.12 |
+| Rider pays | the base fare | $9.60 |
+| Rider also pays | the card processing fee (2.9% + 30¢, rounded up to the cent) | $0.60 |
+| Rider's total | base fare + processing fee | $10.20 |
+| Platform keeps | 5% of the base fare plus the processing fee (Stripe's `application_fee_amount`); the processing fee covers Stripe's card fee | $0.48 + $0.60 |
+| Driver receives | 95% of the base fare, routed to the driver's own Stripe account | $9.12 |
 
-Stripe's card-processing fee is billed to the platform on top of its 5%, so the driver receives the full 95%.
+Stripe's card-processing fee is billed to the platform, so the rider pays a processing fee of 2.9% + 30¢ on top of the base fare (rounded up to the cent, so it covers Stripe's charge on the whole amount). The driver still receives the full 95% of the base fare.
 
-**How a payment flows:** the rider clicks **Pay Now** → `POST /api/stripe/pay` creates a Stripe PaymentIntent for the ride's fare with `transfer_data.destination` set to the driver's Stripe account → the card details are entered in Stripe's Payment Element (Stripe.js, loaded from `js.stripe.com`) → Stripe notifies the backend through a signed webhook (`payment_intent.succeeded`) → the ride is marked as paid in the database and both the rider and the driver see **Payment Complete ✓**. If a webhook is delayed, `POST /api/stripe/confirm` asks Stripe for the outcome directly. A ride only counts as paid when Stripe says so.
+**How a payment flows:** the rider clicks **Pay Now** → `POST /api/stripe/pay` creates a Stripe PaymentIntent for the ride's total (base fare + processing fee) with `transfer_data.destination` set to the driver's Stripe account → the card details are entered in Stripe's Payment Element (Stripe.js, loaded from `js.stripe.com`) → Stripe notifies the backend through a signed webhook (`payment_intent.succeeded`) → the ride is marked as paid in the database and both the rider and the driver see **Payment Complete ✓**. If a webhook is delayed, `POST /api/stripe/confirm` asks Stripe for the outcome directly. A ride only counts as paid when Stripe says so.
 
 **Setup:**
 

@@ -884,12 +884,24 @@
       button.textContent = busy ? busyText : idleText;
     }
 
+    // What the rider pays by card: the base fare plus a processing fee that
+    // covers Stripe's charge (same formula as the server; rides stored before
+    // the fee existed carry no value, so it is worked out here too).
+    function riderPrice(fare) {
+      const fee = typeof fare.processingFee === "number"
+        ? fare.processingFee
+        : Math.ceil(((0.029 * fare.fairFare + 0.30) / (1 - 0.029)) * 100 - 1e-9) / 100;
+      return { processingFee: fee, total: Math.round((fare.fairFare + fee) * 100) / 100 };
+    }
+
     function breakdownRows(fare, opts = {}) {
-      const totalLabel = opts.totalLabel || "Total Fare";
+      const price = riderPrice(fare);
       return (
-        '<div class="fare-row"><span>' + totalLabel + "</span><strong>" + fmt(fare.fairFare) + "</strong></div>" +
-        '<div class="fare-row"><span>Driver gets 95%</span><strong class="row-driver">' + fmt(fare.driverShare) + "</strong></div>" +
-        '<div class="fare-row"><span>Platform fee 5%</span><strong>' + fmt(fare.platformFee) + "</strong></div>"
+        '<div class="fare-row"><span>Base Fare (20% off)</span><strong>' + fmt(fare.fairFare) + "</strong></div>" +
+        '<div class="fare-row"><span>Processing Fee (2.9% + 30\u00a2)</span><strong>' + fmt(price.processingFee) + "</strong></div>" +
+        '<div class="fare-row"><span>' + (opts.totalLabel || "Total") + "</span><strong>" + fmt(price.total) + "</strong></div>" +
+        '<div class="fare-row"><span>Driver gets 95% of the base fare</span><strong class="row-driver">' + fmt(fare.driverShare) + "</strong></div>" +
+        '<div class="fare-row"><span>Platform fee 5% of the base fare</span><strong>' + fmt(fare.platformFee) + "</strong></div>"
       );
     }
 
@@ -1230,11 +1242,11 @@
       riderRide.hidden = true;
       searching.hidden = true;
       fareRoute.textContent = fare.pickup + " \u2192 " + fare.dropoff;
-      farePrice.textContent = fmt(fare.fairFare);
+      farePrice.textContent = fmt(riderPrice(fare).total);
       fareBaseline.textContent = "Standard rideshare ~" + fmt(fare.baselineTotal);
       fareBaseline.title = "Simulated baseline price";
-      fareSave.textContent = "Save " + fmt(fare.riderSavings) + " (20%)";
-      fareMiles.textContent = "Trip distance: " + fare.miles + " mi \u00b7 simulated quote, paid by card after the ride";
+      fareSave.textContent = "Base fare saves " + fmt(fare.riderSavings) + " (20%)";
+      fareMiles.textContent = "Trip distance: " + fare.miles + " mi \u00b7 includes the card processing fee \u00b7 simulated quote";
       fareRows.innerHTML = breakdownRows(fare);
     }
 
@@ -1323,11 +1335,11 @@
           driverRide.hidden = false;
           driverRideTitle.textContent = ride.riderName ? "Rider: " + ride.riderName : "Ride in progress";
           driverRideRoute.textContent = ride.pickup + " \u2192 " + ride.dropoff;
-          driverRideRows.innerHTML = breakdownRows(ride.fare, { totalLabel: "Rider pays" });
+          driverRideRows.innerHTML = breakdownRows(ride.fare, { totalLabel: "Rider pays in total" });
           startGpsSimulation(ride.fare);
           driverPayment = {
             rideId: ride.rideId, status: ride.paymentStatus || "unpaid",
-            amount: ride.fare ? ride.fare.fairFare : null,
+            amount: ride.fare ? riderPrice(ride.fare).total : null,
             driverShare: ride.fare ? ride.fare.driverShare : null,
             riderName: ride.riderName
           };
@@ -1339,13 +1351,13 @@
         riderRide.hidden = false;
         riderDriverName.textContent = "Driver: " + ride.driver.name;
         riderRideRoute.textContent = ride.pickup + " \u2192 " + ride.dropoff;
-        riderRideRows.innerHTML = breakdownRows(ride.fare, { totalLabel: "Total Fare (you pay)" });
+        riderRideRows.innerHTML = breakdownRows(ride.fare, { totalLabel: "Total (you pay)" });
         riderTrackFill.style.width = "0%";
         riderTrackMarker.style.left = "0%";
         riderLiveCoords.textContent = "Waiting for driver GPS…";
         riderPayment = {
           rideId: ride.rideId, status: ride.paymentStatus || "unpaid",
-          amount: ride.fare ? ride.fare.fairFare : null,
+          amount: ride.fare ? riderPrice(ride.fare).total : null,
           driverShare: ride.fare ? ride.fare.driverShare : null,
           currency: ride.fare && ride.fare.currency ? ride.fare.currency : "USD",
           driverName: ride.driver ? ride.driver.name : "your driver",
@@ -1416,7 +1428,7 @@
           (fare.miles ? " (" + fare.miles + " mi)" : "");
         modalFare.textContent = fare.fairFare != null ? fmt(fare.fairFare) : "—";
         modalEarnings.textContent = fare.driverShare != null
-          ? "You earn " + fmt(fare.driverShare) + " (95%)"
+          ? "You earn " + fmt(fare.driverShare) + " (95% of the base fare)"
           : "";
         requestModal.hidden = false;
         acceptRideBtn.focus();
@@ -1730,7 +1742,7 @@
       if (paid) {
         paymentBoxTitle.textContent = "Payment Complete \u2713";
         paymentBoxDetail.textContent = amount + " paid \u00b7 " + fmt(p.driverShare) +
-          " went to " + driverName + " (95%)";
+          " went to " + driverName + " (95% of the base fare)";
         paymentBoxMessage.textContent = "";
       } else if (processing) {
         paymentBoxTitle.textContent = "Processing payment\u2026";
@@ -1739,7 +1751,7 @@
           "We'll update this as soon as Stripe confirms.";
       } else {
         paymentBoxTitle.textContent = "Pay for your ride";
-        paymentBoxDetail.textContent = amount + " \u00b7 " + fmt(p.driverShare) + " goes to " + driverName;
+        paymentBoxDetail.textContent = amount + " in total \u00b7 " + fmt(p.driverShare) + " goes to " + driverName;
         paymentBoxMessage.textContent = failed
           ? (p.message || "The card was declined. Try another card.")
           : "Card payment is optional \u2014 this demo never moves real money.";

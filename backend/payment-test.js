@@ -310,25 +310,25 @@ async function main() {
   // 4. The rider pays DURING the ride
   const rideA = await startRide(rider, driver);
   const fareA = rideA.fare;
-  const amountCents = Math.round(fareA.fairFare * 100);
-  const feeCents = Math.round(fareA.platformFee * 100);
+  const totalCents = Math.round(fareA.total * 100); // base fare + processing fee
+  const feeCents = totalCents - Math.round(fareA.driverShare * 100); // 5% + processing fee
   // The payment_complete listeners are registered in step 6, right before the charge.
   const payA = await request("POST", "/api/stripe/pay", riderToken, { rideId: rideA.rideId });
   expectStatus(payA, 200, "Pay during the ride");
   if (payA.data.status !== "processing" || !payA.data.clientSecret || !payA.data.paymentIntentId ||
-      payA.data.amount !== fareA.fairFare || payA.data.driverShare !== fareA.driverShare) {
+      payA.data.amount !== fareA.total || payA.data.driverShare !== fareA.driverShare) {
     throw new Error("/api/stripe/pay returned an unexpected summary: " + JSON.stringify(payA.data));
   }
   const intentA = await stripe.paymentIntents.retrieve(payA.data.paymentIntentId);
-  if (intentA.amount !== amountCents || intentA.application_fee_amount !== feeCents ||
+  if (intentA.amount !== totalCents || intentA.application_fee_amount !== feeCents ||
       intentA.transfer_data.destination !== driverUser.stripeAccountId ||
       intentA.currency !== "usd" || intentA.status !== "requires_payment_method") {
     throw new Error("PaymentIntent at Stripe is not the 95/5 split: amount " + intentA.amount +
       ", fee " + intentA.application_fee_amount + ", destination " + intentA.transfer_data.destination +
       ", status " + intentA.status);
   }
-  console.log("4. PaymentIntent created: $" + (amountCents / 100).toFixed(2) + " charged, $" +
-    (feeCents / 100).toFixed(2) + " platform fee, $" +
+  console.log("4. PaymentIntent created: $" + (totalCents / 100).toFixed(2) + " charged, $" +
+    (feeCents / 100).toFixed(2) + " kept by the platform (5% + processing fee), $" +
     ((intentA.amount - intentA.application_fee_amount) / 100).toFixed(2) +
     " to the driver's account " + intentA.transfer_data.destination);
 
@@ -363,7 +363,7 @@ async function main() {
   expectStatus(hookA, 200, "payment_intent.succeeded webhook");
   const [riderPaidA, driverPaidA] = await paidA;
   for (const info of [riderPaidA, driverPaidA]) {
-    if (info.rideId !== rideA.rideId || info.status !== "paid" || info.amount !== fareA.fairFare ||
+    if (info.rideId !== rideA.rideId || info.status !== "paid" || info.amount !== fareA.total ||
         info.driverShare !== fareA.driverShare) {
       throw new Error("payment_complete carried the wrong figures: " + JSON.stringify(info));
     }

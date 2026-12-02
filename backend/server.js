@@ -91,6 +91,28 @@ const UPSTREAM_TIMEOUT_MS = 10000;
 const RIDER_DISCOUNT = 0.20; // riders pay 20% less than standard rideshare
 const DRIVER_SHARE = 0.95;   // drivers keep 95% of the fair fare
 const PLATFORM_FEE = 1 - DRIVER_SHARE;
+// Card processing fee, added on top of the rider's base fare so that the
+// platform does not pay for it out of its 5%. Same shape as Stripe's US card
+// pricing (2.9% + 30¢), computed on the total so the fee covers itself.
+const CARD_FEE_RATE = 0.029;
+const CARD_FEE_FIXED = 0.30;
+
+/** Processing fee for a base fare, rounded UP to the cent. */
+function processingFeeFor(baseFare) {
+  const exact = (CARD_FEE_RATE * baseFare + CARD_FEE_FIXED) / (1 - CARD_FEE_RATE);
+  return Math.ceil(exact * 100 - 1e-9) / 100;
+}
+
+/**
+ * What the rider pays by card: the base fare plus the processing fee. Rides
+ * priced before the fee existed get it computed here.
+ */
+function riderPays(fare) {
+  const processingFee = typeof fare.processingFee === "number"
+    ? fare.processingFee
+    : processingFeeFor(fare.fairFare);
+  return { processingFee, total: round2(fare.fairFare + processingFee) };
+}
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -172,16 +194,19 @@ async function calculateFairFare(pickup, dropoff) {
   const fairFare = round2(baselineTotal * (1 - RIDER_DISCOUNT));
   const driverShare = round2(fairFare * DRIVER_SHARE);
   const platformFee = round2(fairFare - driverShare);
+  const processingFee = processingFeeFor(fairFare);
 
   return {
     pickup: pickup.trim(),
     dropoff: dropoff.trim(),
     miles: Math.round(miles * 10) / 10,
     baselineTotal,   // what a standard rideshare would cost (simulated)
-    fairFare,        // what the rider pays (20% less)
+    fairFare,        // the base fare (20% less than standard)
     driverShare,     // what the driver keeps (95%)
     platformFee,     // what FairRide keeps (5%)
     riderSavings: round2(baselineTotal - fairFare),
+    processingFee,   // card processing fee added on top (2.9% + 30¢)
+    total: round2(fairFare + processingFee), // what the rider pays by card
     currency: "USD",
     start,           // included so the demo can animate a GPS track
     end
@@ -545,13 +570,14 @@ function sendAccountError(res, route, err) {
 
 /*
  * How the money moves for one ride:
- *   1. The rider's card is charged the fair fare on the platform's
- *      Stripe account (a PaymentIntent with transfer_data.destination).
- *   2. Stripe keeps application_fee_amount — the 5% platform fee.
- *   3. Stripe moves the remaining 95% to the driver's connected account,
+ *   1. The rider's card is charged the base fare plus a processing fee on
+ *      the platform's Stripe account (a PaymentIntent with transfer_data).
+ *   2. Stripe keeps application_fee_amount — the 5% platform fee plus the
+ *      processing fee, which covers Stripe's own card fee.
+ *   3. Stripe moves the rest (95% of the base fare) to the driver's account,
  *      which pays it out to the driver's bank.
- * Stripe's own card-processing fee is billed to the platform on top, so
- * it comes out of the platform's 5%.
+ * The driver's 95% and the platform's 5% are both calculated on the base
+ * fare; the processing fee belongs to the platform and covers Stripe's fee.
  */
 
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || null;
@@ -623,7 +649,9 @@ function paymentSummary(ride, extra = {}) {
     rideId: ride.rideId,
     status: ride.paymentStatus || "unpaid",
     paymentIntentId: ride.paymentIntentId || null,
-    amount: fare.fairFare,
+    amount: riderPays(fare).total, // base fare + processing fee
+    processingFee: riderPays(fare).processingFee,
+    baseFare: fare.fairFare,
     currency: fare.currency || "USD",
     driverShare: fare.driverShare,
     platformFee: fare.platformFee,
@@ -1077,9 +1105,10 @@ app.post("/api/stripe/onboard", requireAuth, async (req, res) => {
 /**
  * POST /api/stripe/pay  { rideId }   (the ride's rider only)
  * Creates — or reuses — a Stripe PaymentIntent for the ride's fare on the
- * platform's account. Stripe takes the 5% application fee for FairRide
- * and transfers the other 95% to the driver's connected account. The
- * response carries the client secret the frontend gives Stripe Elements.
+ * platform's account: the base fare plus a processing fee. Stripe keeps
+ * the 5% platform fee and the processing fee for FairRide and transfers
+ * 95% of the base fare to the driver's connected account. The response
+ * carries the client secret the frontend gives Stripe Elements.
  */
 app.post("/api/stripe/pay", requireAuth, async (req, res) => {
   try {
@@ -1088,8 +1117,9 @@ app.post("/api/stripe/pay", requireAuth, async (req, res) => {
     if (ride.paymentStatus === "paid") return res.json(paymentSummary(ride));
 
     const fare = ride.fare && typeof ride.fare === "object" ? ride.fare : {};
-    const amount = toCents(fare.fairFare);
-    const applicationFeeAmount = toCents(fare.platformFee);
+    const amount = toCents(riderPays(fare).total);
+    // FairRide keeps its 5% and the processing fee; what is left is the driver's 95%.
+    const applicationFeeAmount = amount - toCents(fare.driverShare);
     if (!(amount > 0) || !(applicationFeeAmount >= 0) || applicationFeeAmount > amount) {
       throw new HttpError(502, "This ride has no usable fare, so it can't be paid by card.");
     }
